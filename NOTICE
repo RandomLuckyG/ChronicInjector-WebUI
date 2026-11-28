@@ -1,0 +1,24 @@
+ChronicInjector
+===============
+
+This project is derived from sprxinj by BlackBearReloaded.
+
+    sprxinj - a standalone SPRX injector
+    Copyright (C) 2026 BlackBearReloaded
+    Licensed under the GNU General Public License, version 3 or later.
+
+Original work: sprxinj, the standalone SPRX injector payload that loads an
+.sprx plugin into a running PS5 game using the libhijacker mechanism (ptrace
+attach, resolve the game's own sceKernelLoadStartModule through kernel R/W,
+stage a thread, run it, restore).
+
+This repository renames that work to ChronicInjector and modifies it as
+described in the "Credits and licence" section of README.md: renamed project
+and binary, catalogue and control protocol additions, load-transaction bug
+fixes, and a plain Makefile build.
+
+The upstream copyright notice and SPDX identifier are kept in every source
+file. ChronicInjector is distributed under GPL-3.0-or-later; see LICENSE.
+
+Upstream sprxinj itself builds on HYPERHEN and on OnionHEN / LightningMods
+ptrace_sprx_runtime.cpp, as noted in injector/load_transaction.hpp.
