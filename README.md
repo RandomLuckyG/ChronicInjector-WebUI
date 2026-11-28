@@ -14,7 +14,7 @@ It is a renamed and modified version of **sprxinj** by BlackBearReloaded. The lo
 
 ### Support
 
-Questions and releases are on Discord. Tips use the same Bitcoin, Patreon, and Lightning codes as Ghostcontrol.
+Questions and releases are on Discord.
 
 <p align="center">
   <a href="https://discord.gg/4qnxTfXr8E"><img src="media/qr/discord.png" alt="Discord QR" width="120" /></a>
