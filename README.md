@@ -1,8 +1,37 @@
+<!-- unleashedapi -->
+<p align="center">
+  <a href="https://unleashedapi.com/?utm_source=github&utm_medium=readme&utm_campaign=stonedmodder&utm_content=ChronicInjector">
+    <img src="https://raw.githubusercontent.com/StonedModder/unleashedapi/main/assets/banner.png" alt="UnleashedAPI — uncensored OpenAI-compatible AI API. Free to start." width="100%">
+  </a><br>
+  <a href="https://unleashedapi.com/?utm_source=github&utm_medium=readme&utm_campaign=stonedmodder&utm_content=ChronicInjector"><strong>UnleashedAPI</strong></a> — uncensored OpenAI-compatible models. Free to start, no prompt logging.
+</p>
+
 # ChronicInjector
 
 ChronicInjector is a standalone payload for a jailbroken PS5 that loads an `.sprx` plugin into a game that is already running, and starts it. You send it to elfldr on port 9021 the same way you send any other payload, then drive it over a small text protocol on port 9188. It needs no HEN, no Toolbox and nothing else resident on the console.
 
 It is a renamed and modified version of **sprxinj** by BlackBearReloaded. The load mechanism and most of this code come from that project. See [Credits](#credits-and-licence).
+
+### Support
+
+Questions and releases are on Discord. Tips use the same Bitcoin, Patreon, and Lightning codes as Ghostcontrol.
+
+<p align="center">
+  <a href="https://discord.gg/4qnxTfXr8E"><img src="media/qr/discord.png" alt="Discord QR" width="120" /></a>
+  &nbsp;&nbsp;&nbsp;
+  <img src="media/qr/btc.png" alt="Bitcoin QR" width="120" />
+  &nbsp;&nbsp;&nbsp;
+  <a href="https://www.patreon.com/c/u4772250"><img src="media/qr/patreon.png" alt="Patreon QR" width="120" /></a>
+  &nbsp;&nbsp;&nbsp;
+  <img src="media/qr/lightning.png" alt="Lightning QR" width="120" />
+</p>
+
+| | |
+|---|---|
+| **Discord** | [discord.gg/4qnxTfXr8E](https://discord.gg/4qnxTfXr8E) |
+| **Bitcoin** | `bc1qa9zfgnccajsw8vg7k287qz5a7apf8pefj5jjx5` |
+| **Patreon** | [patreon.com/c/u4772250](https://www.patreon.com/c/u4772250) |
+| **Lightning** | Scan the Lightning QR above |
 
 ## Why it exists
 
