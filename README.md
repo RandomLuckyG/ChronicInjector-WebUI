@@ -116,7 +116,7 @@ ChronicInjector is derived from **sprxinj** by **BlackBearReloaded**, which is t
 
 Changes in this repository, relative to upstream sprxinj:
 
-- Renamed the project and the payload binary, and updated the Makefile to match. The protocol identity string `sprxinj` is unchanged on purpose, for client compatibility, and the internal namespace is still `mapverse::inject` because renaming it would touch every file for no functional gain.
+
 - Added and reworked the catalogue handling: title validation, path escaping checks, ordered plugins, preservation of unknown keys on rewrite.
 - Added the control protocol surface described above, including `WATCH`, `EJECT` and `LIST`.
 - Bug fixes in the load transaction: explicit page ownership rollback, module-table identity check instead of trusting the loader return value, and a fail-closed state after an uncertain remote call.
