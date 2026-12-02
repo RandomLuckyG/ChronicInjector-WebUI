@@ -1,3 +1,7 @@
 # Build output
 *.elf
 build/
+dist/
+__pycache__/
+*.pyc
+.vscode/

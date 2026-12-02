@@ -149,8 +149,14 @@ InjectResult load_transaction(Runtime &rt, const std::string &path, bool dry)
         {
             out.raw = static_cast<std::int32_t>(remote);
             if (out.raw < 0)
-                return fail("sceKernelLoadStartModule refused the plugin (" +
-                            std::to_string(out.raw) + ")");
+            {
+                char eb[128];
+                std::snprintf(eb, sizeof eb,
+                              "sceKernelLoadStartModule refused the plugin (0x%08x / %lld)",
+                              static_cast<unsigned>(static_cast<std::uint32_t>(out.raw)),
+                              static_cast<long long>(out.raw));
+                return fail(eb);
+            }
             if (verified_handle != 0)
             {
                 out.ok = true;

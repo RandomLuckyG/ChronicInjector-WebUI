@@ -2,7 +2,7 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include "injector/catalog.hpp"
+#include "injector/profiles.h"
 #include <cstdlib>
 #include <fcntl.h>
 #include <string>
@@ -13,14 +13,14 @@ namespace mapverse::inject
 {
 inline bool canonical_plugin_file(const std::string &path, std::string *canonical)
 {
-    if (path.empty() || path.front() != '/' || !Catalog::valid_plugin(path))
+    if (path.empty() || path.front() != '/' || !profile_valid_sprx_path(path.c_str()))
         return false;
     char *resolved = ::realpath(path.c_str(), nullptr);
     if (resolved == nullptr)
         return false;
     std::string name(resolved);
     std::free(resolved);
-    if (!Catalog::valid_plugin(name) || name.substr(name.find_last_of('/') + 1).size() > 255)
+    if (!profile_valid_sprx_path(name.c_str()) || name.substr(name.find_last_of('/') + 1).size() > 255)
         return false;
     const int fd = ::open(name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)

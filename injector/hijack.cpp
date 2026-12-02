@@ -4,9 +4,14 @@
 
 #include "injector/hijack.hpp"
 #include "injector/load_transaction.hpp"
-#include "injector/plugin_file.hpp"
+#include "injector/profiles.h"
 #include "injector/remote_frame.hpp"
 #include "injector/ownership.hpp"
+#if defined(MAPVERSE_PAYLOAD)
+#include "injector/plugin_file.hpp"
+#elif defined(MOCK_PS5)
+#include "tests/mock_ps5.h"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -15,11 +20,11 @@
 #include <cstdio>
 #include <chrono>
 #include <mutex>
-#include <map>
 #include <string>
 
 #if defined(MAPVERSE_PAYLOAD)
 #include <ps5/kernel.h>
+#include <signal.h>
 
 #include <sys/mman.h>
 #include <sys/ptrace.h>
@@ -35,7 +40,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <ctime>
 #include <unistd.h>
 
 #endif
@@ -76,6 +80,38 @@ std::string title_in_path(const std::string &path)
     return {};
 }
 
+struct Ps5AppInfo
+{
+    std::uint32_t app_id;
+    std::uint64_t unknown1;
+    char title_id[14];
+    char unknown2[0x3c];
+};
+static_assert(offsetof(Ps5AppInfo, title_id) == 16, "Ps5AppInfo title_id offset mismatch");
+
+extern "C" int sceKernelGetAppInfo(pid_t pid, Ps5AppInfo *info);
+
+std::string normalize_valid_title(const char *raw, std::size_t max_len)
+{
+    if (!raw || max_len < 9)
+        return {};
+    const std::size_t n = ::strnlen(raw, max_len);
+    if (n < 9)
+        return {};
+    char buf[16] = {};
+    const std::size_t copy_n = n < 15 ? n : 15;
+    for (std::size_t i = 0; i < copy_n; ++i)
+        buf[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(raw[i])));
+    buf[copy_n] = '\0';
+    if (profile_valid_title_id(buf))
+        return std::string(buf);
+    // Tolerate trailing suffix after 9-char title ID (e.g. "PPSA12345_00")
+    buf[9] = '\0';
+    if (profile_valid_title_id(buf))
+        return std::string(buf);
+    return {};
+}
+
 std::string proc_pathname(int pid)
 {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, pid};
@@ -84,6 +120,30 @@ std::string proc_pathname(int pid)
     if (::sysctl(mib, 4, buffer, &size, nullptr, 0) != 0 || size == 0)
         return {};
     return std::string(buffer, strnlen(buffer, size));
+}
+
+// Resolve a process's Title ID (e.g. "PPSA23226" / "CUSA00001").
+// On PS5 FW 13.60+, KERN_PROC_PATHNAME returns empty for game processes, so we
+// query sceKernelGetAppInfo() first (same ABI as ps5-payload-dev/sdk & pldmgr)
+// and fall back to parsing the sandbox pathname.
+std::string proc_title_id(int pid, int *app_id_out = nullptr)
+{
+    if (pid <= 1)
+        return {};
+    Ps5AppInfo info{};
+    if (sceKernelGetAppInfo(pid, &info) == 0)
+    {
+        if (app_id_out != nullptr && info.app_id != 0)
+            *app_id_out = static_cast<int>(info.app_id);
+        std::string tid = normalize_valid_title(info.title_id, sizeof(info.title_id));
+        if (!tid.empty())
+            return tid;
+        // Defensive fallback if a firmware ever shifts title_id by +4 bytes
+        tid = normalize_valid_title(info.title_id + 4, sizeof(info.title_id) - 4);
+        if (!tid.empty())
+            return tid;
+    }
+    return title_in_path(proc_pathname(pid));
 }
 
 // Every process whose comm is exactly "eboot.bin", excluding this payload.
@@ -206,7 +266,7 @@ int pt_copyin(int pid, const void *buf, std::intptr_t addr, std::size_t len)
     return sys_ptrace(PT_IO, pid, reinterpret_cast<caddr_t>(&iod), 0) == 0 &&
                    iod.piod_len == len ? 0 : -1;
 }
-[[maybe_unused]] int pt_copyout(int pid, std::intptr_t addr, void *buf, std::size_t len)
+int pt_copyout(int pid, std::intptr_t addr, void *buf, std::size_t len)
 {
     ptrace_io_desc iod{};
     iod.piod_op = PIOD_READ_D;
@@ -349,52 +409,6 @@ bool pt_enter(int pid, std::intptr_t fn, const std::uint64_t args[6],
     g_frame_clean = !g_remote_frame.dirty;
     return complete;
 }
-// A bare `syscall` (0f 05) inside the game's own libkernel. The upstream code
-// resolved this through a NID that does not exist on every firmware; scanning
-// for the opcode is evidence-based and firmware-independent. Only `0f 05` is
-// ever executed: the stepper breaks at fn+2 before any following RET runs.
-// Locate a `syscall` (0f 05) within `window` bytes of `anchor`, returning its
-// exact address. Returns 0 when the region is unreadable or holds no syscall.
-std::intptr_t find_syscall_in(int pid, std::intptr_t anchor, std::size_t window)
-{
-    if (anchor == 0)
-        return 0;
-    const auto start = static_cast<std::uint64_t>(anchor) - (window / 2);
-    std::vector<unsigned char> bytes(window);
-    if (pt_copyout(pid, static_cast<std::intptr_t>(start), bytes.data(), bytes.size()) != 0)
-        return 0;
-    for (std::size_t i = 0; i + 1 < bytes.size(); ++i)
-        if (bytes[i] == 0x0f && bytes[i + 1] == 0x05)
-            return static_cast<std::intptr_t>(start + i);
-    return 0;
-}
-std::intptr_t find_syscall_site(int pid)
-{
-    static int cached_pid = -1;
-    static std::intptr_t cached = 0;
-    if (cached_pid == pid && cached != 0)
-        return cached;
-    const auto anchor = pt_resolve(pid, "PGhQHd-dzv8"); // sceKernelMmap wrapper
-    if (anchor == 0)
-        return 0;
-    constexpr std::size_t window = 0x4000;
-    const auto start = static_cast<std::uint64_t>(anchor) - window;
-    std::vector<unsigned char> bytes(window * 2);
-    if (pt_copyout(pid, static_cast<std::intptr_t>(start), bytes.data(), bytes.size()) != 0)
-        return 0;
-    for (std::size_t i = 0; i + 1 < bytes.size(); ++i)
-    {
-        if (bytes[i] != 0x0f || bytes[i + 1] != 0x05)
-            continue;
-        const auto site = static_cast<std::intptr_t>(start + i);
-        if (!vm_range(pid, static_cast<std::uint64_t>(site), 2, KVME_PROT_EXEC | KVME_PROT_READ))
-            continue;
-        cached_pid = pid;
-        cached = site;
-        return site;
-    }
-    return 0;
-}
 // Diagnostic: last remote syscall number, raw rax and whether the frame
 // transport itself succeeded. Lets a caller tell "syscall returned -1" from
 // "the remote frame never ran".
@@ -405,49 +419,6 @@ struct SyscallTrace
     bool transport_ok = false;
 };
 SyscallTrace g_last_syscall;
-
-
-// Find the `syscall` instruction inside the target's getpid wrapper without
-// reading code (the page may be execute-only). Steps from the export, resetting
-// rax to a sentinel before each step; the instruction that advances rip by 2
-// bytes without moving rsp is the syscall. A `ret` shows up as an rsp change
-// and aborts the search. Bounded to a short wrapper window.
-std::intptr_t locate_syscall_by_step(int pid)
-{
-    const auto fn = pt_resolve(pid, "HoLVWNanBBc"); // getpid
-    if (fn == 0)
-        return 0;
-    reg original{};
-    if (!pt_getregs(pid, original))
-        return 0;
-    reg probe = original;
-    probe.r_rip = static_cast<decltype(probe.r_rip)>(fn);
-    probe.r_rax = 0;                       // sentinel: a real syscall overwrites it
-    const auto entry_rsp = static_cast<std::uint64_t>(probe.r_rsp);
-    if (!pt_setregs(pid, probe))
-        return 0;
-    std::intptr_t found = 0;
-    for (int i = 0; i < 12; ++i)
-    {
-        const auto before = static_cast<std::uint64_t>(probe.r_rip);
-        if (!pt_step(pid, 0) || !pt_getregs(pid, probe))
-            break;
-        const auto after = static_cast<std::uint64_t>(probe.r_rip);
-        if (static_cast<std::uint64_t>(probe.r_rsp) != entry_rsp)
-            break;                          // hit ret/epilogue: not the syscall
-        if (after == before + 2)
-        {
-            found = static_cast<std::intptr_t>(before);
-            break;
-        }
-        // Not the syscall: restore rax and keep walking the wrapper.
-        probe.r_rax = 0;
-        if (!pt_setregs(pid, probe) || after <= before || after > fn + 0x40)
-            break;
-    }
-    (void)pt_setregs(pid, original);
-    return found;
-}
 
 
 // Walk the target's getpid wrapper instruction by instruction and record each
@@ -647,7 +618,7 @@ ProcessIdentity observe_identity(int pid, const std::string &title)
         return {};
     ProcessIdentity identity{pid, before.ki_start.tv_sec, before.ki_start.tv_usec,
                              kernel_get_proc(pid), title};
-    if (!identity.valid() || title_in_path(proc_pathname(pid)) != title ||
+    if (!identity.valid() || proc_title_id(pid) != title ||
         !process_record(pid, after) || before.ki_start.tv_sec != after.ki_start.tv_sec ||
         before.ki_start.tv_usec != after.ki_start.tv_usec || kernel_get_proc(pid) != identity.kernel_object)
         return {};
@@ -659,11 +630,6 @@ bool proc_alive(int pid)
     return kernel_get_proc(pid) != 0;
 }
 } // namespace
-
-bool injection_available()
-{
-    return true;
-}
 
 std::string process_table()
 {
@@ -687,8 +653,9 @@ std::string process_table()
         if (p->ki_pid <= 1)
             continue;
         const std::string path = proc_pathname(p->ki_pid);
+        const std::string tid = proc_title_id(p->ki_pid);
         const std::string comm(p->ki_comm, ::strnlen(p->ki_comm, sizeof p->ki_comm));
-        out += std::to_string(p->ki_pid) + "\t" + comm + "\t" + title_in_path(path) + "\t" + path + "\n";
+        out += std::to_string(p->ki_pid) + "\t" + comm + "\t" + tid + "\t" + path + "\n";
     }
     return out.empty() ? std::string("(no processes)\n") : out;
 }
@@ -718,11 +685,21 @@ std::pair<std::string, int> running_game(int *app_id)
         if (p->ki_pid <= 1 || p->ki_pid == ::getpid() ||
             std::strncmp(p->ki_comm, "eboot.bin", sizeof(p->ki_comm)) != 0)
             continue;
-        const auto title = title_in_path(proc_pathname(p->ki_pid));
+        int aid = -1;
+        const auto title = proc_title_id(p->ki_pid, &aid);
         if (title.starts_with("CUSA") || title.starts_with("PPSA"))
+        {
+            if (app_id != nullptr)
+                *app_id = aid;
             return {title, p->ki_pid};
-        found = p->ki_pid; // comm matched; title unreadable on this firmware
-        ++matches;
+        }
+        // Only treat eboot.bin with an unreadable title as an unknown candidate
+        // (never misclassify known system/webapp titles such as NPXS or CHRN).
+        if (title.empty())
+        {
+            found = p->ki_pid;
+            ++matches;
+        }
     }
     // Exactly one eboot.bin is unambiguous even when its path cannot be read.
     if (matches == 1)
@@ -759,10 +736,14 @@ int pid_of_title(const std::string &title)
         const int pid = p->ki_pid;
         if (pid <= 1 || pid == ::getpid() || std::strncmp(p->ki_comm, "eboot.bin", sizeof p->ki_comm) != 0)
             continue;
-        if (title_in_path(proc_pathname(pid)) == title)
+        const std::string tid = proc_title_id(pid);
+        if (tid == title)
             return pid;
-        fallback = pid; // comm matched but the path is unreadable on this fw
-        ++others;
+        if (tid.empty())
+        {
+            fallback = pid; // comm matched but the title is unreadable on this fw
+            ++others;
+        }
     }
     // Firmware where KERN_PROC_PATHNAME returns nothing: accept the only
     // eboot.bin there is, and only when it is the sole candidate.
@@ -773,6 +754,54 @@ int pid_of_title(const std::string &title)
 
 namespace
 {
+struct ManualLoadedEntry
+{
+    int pid;
+    std::intptr_t identity;
+    std::string basename;
+    std::uint32_t handle;
+};
+std::mutex g_manual_loaded_mutex;
+std::vector<ManualLoadedEntry> g_manual_loaded;
+std::uint32_t g_next_manual_handle = 0x80000001u;
+
+std::uint32_t find_manual_loaded(int pid, std::intptr_t identity, const std::string &basename)
+{
+    if (pid <= 1 || identity == 0 || basename.empty())
+        return 0;
+    std::lock_guard<std::mutex> lock(g_manual_loaded_mutex);
+    for (auto it = g_manual_loaded.begin(); it != g_manual_loaded.end();)
+    {
+        if (kernel_get_proc(it->pid) != it->identity)
+        {
+            it = g_manual_loaded.erase(it);
+            continue;
+        }
+        if (it->pid == pid && it->identity == identity && it->basename == basename)
+            return it->handle;
+        ++it;
+    }
+    return 0;
+}
+
+std::uint32_t record_manual_loaded(int pid, std::intptr_t identity, const std::string &basename)
+{
+    std::lock_guard<std::mutex> lock(g_manual_loaded_mutex);
+    for (const auto &e : g_manual_loaded)
+    {
+        if (e.pid == pid && e.identity == identity && e.basename == basename)
+            return e.handle;
+    }
+    const std::uint32_t h = g_next_manual_handle++;
+    if (g_next_manual_handle < 0x80000001u)
+        g_next_manual_handle = 0x80000001u;
+    g_manual_loaded.push_back({pid, identity, basename, h});
+    return h;
+}
+
+// Forward declaration for automatic fallback when sceKernelLoadStartModule refuses an FSELF/OELF.
+InjectResult manual_map_sprx_fallback(int pid, std::intptr_t identity, const std::string &host_path);
+
 class NativeLoadRuntime
 {
   public:
@@ -782,18 +811,20 @@ class NativeLoadRuntime
     {
         if (kernel_get_proc(pid_) != identity_)
             return false;
-        const std::string on_disk = proc_pathname(pid_);
-        // An unreadable path cannot confirm or refute the title; the process
+        const std::string cur_title = proc_title_id(pid_);
+        // An unreadable title cannot confirm or refute the title; the process
         // generation check above already ties this to the exact process.
-        if (on_disk.empty())
+        if (cur_title.empty())
             return true;
-        return title_in_path(on_disk) == title_;
+        return cur_title == title_;
     }
     bool frame_clean() const { return g_frame_clean; }
     std::uint32_t find_loaded(const std::string &name) const
     {
         std::uint32_t handle = 0;
-        return kernel_dynlib_handle(pid_, name.c_str(), &handle) == 0 ? handle : 0;
+        if (kernel_dynlib_handle(pid_, name.c_str(), &handle) == 0 && handle != 0)
+            return handle;
+        return find_manual_loaded(pid_, identity_, name);
     }
     bool attach()
     {
@@ -844,6 +875,233 @@ class NativeLoadRuntime
     std::intptr_t identity_;
     std::string title_;
 };
+
+// Mirror OnionHEN PreparedTargetAccess: stage a plugin into an exec-capable
+// directory inside a sandboxed game's own container (NEVER swap fd_rdir/fd_jdir
+// on a live game and NEVER stage into download0 which is mounted MNT_NOEXEC).
+bool find_sandbox_slot(const std::string &title, std::string *slot_out)
+{
+    if (!slot_out || title.empty())
+        return false;
+    std::string best;
+    time_t best_mtime = 0;
+    for (int slot = 0; slot <= 50; ++slot)
+    {
+        char buf[128] = {};
+        std::snprintf(buf, sizeof buf, "/mnt/sandbox/%s_%03d", title.c_str(), slot);
+        struct stat st{};
+        if (::stat(buf, &st) == 0 && S_ISDIR(st.st_mode))
+        {
+            if (best.empty() || st.st_mtime >= best_mtime)
+            {
+                best = buf;
+                best_mtime = st.st_mtime;
+            }
+        }
+    }
+    if (best.empty())
+        return false;
+    *slot_out = std::move(best);
+    return true;
+}
+
+bool copy_file_exec_atomic(const std::string &src_path, const std::string &dst_dir,
+                           const std::string &dst_path)
+{
+    if (::mkdir(dst_dir.c_str(), 0755) != 0 && errno != EEXIST)
+        return false;
+    (void)::chmod(dst_dir.c_str(), 0755);
+
+    const int src_fd = ::open(src_path.c_str(), O_RDONLY);
+    if (src_fd < 0)
+        return false;
+
+    const std::string tmp_path = dst_path + ".tmp";
+    const int dst_fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (dst_fd < 0)
+    {
+        ::close(src_fd);
+        return false;
+    }
+
+    unsigned char buf[16384];
+    bool ok = true;
+    while (true)
+    {
+        const ssize_t n = ::read(src_fd, buf, sizeof buf);
+        if (n == 0)
+            break;
+        if (n < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            ok = false;
+            break;
+        }
+        ssize_t written = 0;
+        while (written < n)
+        {
+            const ssize_t w = ::write(dst_fd, buf + written, static_cast<std::size_t>(n - written));
+            if (w < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                ok = false;
+                break;
+            }
+            written += w;
+        }
+        if (!ok)
+            break;
+    }
+
+    if (::close(dst_fd) != 0)
+        ok = false;
+    ::close(src_fd);
+
+    if (!ok)
+    {
+        (void)::unlink(tmp_path.c_str());
+        return false;
+    }
+    (void)::chmod(tmp_path.c_str(), 0755);
+    if (::rename(tmp_path.c_str(), dst_path.c_str()) != 0)
+    {
+        (void)::unlink(tmp_path.c_str());
+        return false;
+    }
+    (void)::chmod(dst_path.c_str(), 0755);
+    return true;
+}
+
+std::string prepare_guest_plugin_path(int pid, const std::string &title,
+                                      const std::string &host_path)
+{
+    (void)::chmod(host_path.c_str(), 0755);
+    const std::intptr_t root_vnode = kernel_get_root_vnode();
+    const std::intptr_t rootdir = kernel_get_proc_rootdir(pid);
+    const bool sandboxed = (root_vnode != 0 && rootdir != 0 && rootdir != root_vnode);
+    if (!sandboxed)
+        return host_path;
+
+    std::string slot_path;
+    if (!find_sandbox_slot(title, &slot_path))
+        return host_path;
+
+    // If the file is already mounted directly inside the sandbox (e.g. /data/...),
+    // use it directly after ensuring +x permissions.
+    const std::string direct_in_sandbox = slot_path + host_path;
+    struct stat st{};
+    if (::stat(direct_in_sandbox.c_str(), &st) == 0 && S_ISREG(st.st_mode))
+    {
+        (void)::chmod(direct_in_sandbox.c_str(), 0755);
+        return host_path;
+    }
+
+    // Stage into an exec-capable directory inside the sandbox (avoid download0: MNT_NOEXEC).
+    constexpr const char *kExecSubdirs[] = {"data", "system_tmp", "temp0"};
+    std::string host_stage_dir;
+    std::string guest_stage_dir;
+    for (const char *sub : kExecSubdirs)
+    {
+        const std::string candidate = slot_path + "/" + sub;
+        if (::stat(candidate.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+        {
+            host_stage_dir = candidate + "/.chronic_sprx";
+            guest_stage_dir = std::string("/") + sub + "/.chronic_sprx";
+            break;
+        }
+    }
+    if (host_stage_dir.empty())
+    {
+        host_stage_dir = slot_path + "/.chronic_sprx";
+        guest_stage_dir = "/.chronic_sprx";
+    }
+
+    const std::size_t slash = host_path.find_last_of('/');
+    const std::string base = (slash == std::string::npos) ? host_path : host_path.substr(slash + 1);
+    const std::string host_stage_path = host_stage_dir + "/" + base;
+    if (copy_file_exec_atomic(host_path, host_stage_dir, host_stage_path))
+        return guest_stage_dir + "/" + base;
+
+    return host_path;
+}
+
+// Transiently elevate target game ucred (mirroring OnionHEN PreparedTargetAccess)
+// so sceKernelLoadStartModule can load homebrew/FSELF .sprx modules, then always
+// restore the exact saved ucred snapshot upon scope exit.
+class ScopedTargetCredElevation
+{
+  public:
+    ScopedTargetCredElevation(int pid, std::intptr_t identity, bool enable)
+        : pid_(pid), identity_(identity)
+    {
+        if (!enable || pid_ <= 1 || identity_ == 0 || kernel_get_proc(pid_) != identity_)
+            return;
+
+        saved_uid_ = kernel_get_ucred_uid(pid_);
+        saved_ruid_ = kernel_get_ucred_ruid(pid_);
+        saved_svuid_ = kernel_get_ucred_svuid(pid_);
+        saved_rgid_ = kernel_get_ucred_rgid(pid_);
+        saved_svgid_ = kernel_get_ucred_svgid(pid_);
+        saved_authid_ = kernel_get_ucred_authid(pid_);
+        if (saved_authid_ == 0 ||
+            kernel_get_ucred_caps(pid_, saved_caps_) != 0 ||
+            kernel_get_ucred_attrs(pid_, saved_attrs_) != 0)
+            return;
+
+        static constexpr std::uint8_t kFullCaps[16] = {
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        };
+        static constexpr std::uint64_t kJbAuthId = 0x4801000000000013ull;
+
+        std::uint8_t elev_attrs[32];
+        std::memcpy(elev_attrs, saved_attrs_, sizeof elev_attrs);
+        elev_attrs[3] |= 0x80;
+
+        if (kernel_set_ucred_uid(pid_, 0) != 0)
+            return;
+        (void)kernel_set_ucred_ruid(pid_, 0);
+        (void)kernel_set_ucred_svuid(pid_, 0);
+        (void)kernel_set_ucred_rgid(pid_, 0);
+        (void)kernel_set_ucred_svgid(pid_, 0);
+        (void)kernel_set_ucred_authid(pid_, kJbAuthId);
+        (void)kernel_set_ucred_caps(pid_, kFullCaps);
+        (void)kernel_set_ucred_attrs(pid_, elev_attrs);
+        elevated_ = true;
+    }
+
+    ~ScopedTargetCredElevation()
+    {
+        if (!elevated_ || pid_ <= 1 || kernel_get_proc(pid_) != identity_)
+            return;
+        (void)kernel_set_ucred_attrs(pid_, saved_attrs_);
+        (void)kernel_set_ucred_caps(pid_, saved_caps_);
+        (void)kernel_set_ucred_authid(pid_, saved_authid_);
+        (void)kernel_set_ucred_svgid(pid_, saved_svgid_);
+        (void)kernel_set_ucred_rgid(pid_, saved_rgid_);
+        (void)kernel_set_ucred_svuid(pid_, saved_svuid_);
+        (void)kernel_set_ucred_ruid(pid_, saved_ruid_);
+        (void)kernel_set_ucred_uid(pid_, saved_uid_);
+    }
+
+    ScopedTargetCredElevation(const ScopedTargetCredElevation &) = delete;
+    ScopedTargetCredElevation &operator=(const ScopedTargetCredElevation &) = delete;
+
+  private:
+    int pid_;
+    std::intptr_t identity_;
+    bool elevated_ = false;
+    uid_t saved_uid_ = 0;
+    uid_t saved_ruid_ = 0;
+    uid_t saved_svuid_ = 0;
+    gid_t saved_rgid_ = 0;
+    gid_t saved_svgid_ = 0;
+    std::uint64_t saved_authid_ = 0;
+    std::uint8_t saved_caps_[16] = {};
+    std::uint8_t saved_attrs_[32] = {};
+};
 } // namespace
 
 InjectResult inject_sprx(int pid, const std::string &sprx_path, bool dry_run,
@@ -865,21 +1123,20 @@ InjectResult inject_sprx(int pid, const std::string &sprx_path, bool dry_run,
             return out;
         }
     }
-    if (pid <= 1 || identity == 0 || !Catalog::valid_title(expected_title))
+    if (pid <= 1 || identity == 0 || !profile_valid_title_id(expected_title.c_str()))
     {
         InjectResult out;
         out.error = "the exact game process is not running";
         return out;
     }
-    // Identity gate. The process path is authoritative when the kernel returns
-    // it. On firmware where KERN_PROC_PATHNAME yields nothing (observed on
-    // 13.60) it cannot be read at all, so accept the pid only when it is the
-    // single eboot.bin process -- never when several could be meant.
+    // Identity gate. Resolve via sceKernelGetAppInfo() / KERN_PROC_PATHNAME.
+    // Only if neither yields a title ID on a given firmware do we fall back to
+    // requiring a unique eboot.bin candidate.
     {
-        const std::string on_disk = proc_pathname(pid);
-        if (!on_disk.empty())
+        const std::string actual_title = proc_title_id(pid);
+        if (!actual_title.empty())
         {
-            if (title_in_path(on_disk) != expected_title)
+            if (actual_title != expected_title)
             {
                 InjectResult out;
                 out.error = "the exact game process is not running";
@@ -892,7 +1149,7 @@ InjectResult inject_sprx(int pid, const std::string &sprx_path, bool dry_run,
             if (candidates.size() != 1 || candidates.front() != pid)
             {
                 InjectResult out;
-                out.error = "process path is unreadable on this firmware and the "
+                out.error = "process title is unreadable on this firmware and the "
                             "eboot.bin candidate is not unique; refusing";
                 return out;
             }
@@ -905,12 +1162,36 @@ InjectResult inject_sprx(int pid, const std::string &sprx_path, bool dry_run,
         out.error = "plugin must resolve to an existing nonempty regular .sprx/.prx file";
         return out;
     }
+    const std::string guest_path = dry_run
+        ? canonical
+        : prepare_guest_plugin_path(pid, expected_title, canonical);
+    ScopedTargetCredElevation cred_guard(pid, identity, !dry_run);
     g_frame_clean = true;
     g_transport_error.clear();
     NativeLoadRuntime runtime(pid, identity, expected_title);
-    InjectResult result = load_transaction(runtime, canonical, dry_run);
+    InjectResult result = load_transaction(runtime, guest_path, dry_run);
     if (!g_frame_clean)
         result.uncertain = true;
+    // Automatic Manual-Map fallback (with in-memory FSELF unwrapping + JMP_SLOT
+    // relocation) when sceKernelLoadStartModule refuses an unsigned/FSELF module
+    // on FW 13.60 (ENOEXEC / ESDKVERSION / EACCES / ENOENT).
+    if (!dry_run && !result.ok && !result.uncertain && g_frame_clean)
+    {
+        const auto sce_rc = static_cast<std::uint32_t>(static_cast<std::int32_t>(result.raw));
+        if (sce_rc == 0x80020008u || sce_rc == 0x80020063u ||
+            sce_rc == 0x8002000Du || sce_rc == 0x80020002u)
+        {
+            InjectResult mm = manual_map_sprx_fallback(pid, identity, canonical);
+            if (mm.ok || !mm.error.empty())
+            {
+                if (!mm.ok)
+                    mm.error = result.error + "; " + mm.error;
+                result = std::move(mm);
+            }
+            if (!g_frame_clean)
+                result.uncertain = true;
+        }
+    }
     if (result.uncertain)
     {
         // Retain the full generation-bound identity so a reused PID or a
@@ -1026,319 +1307,679 @@ struct Elf64RelaMini
     std::uint64_t offset, info;
     std::int64_t addend;
 };
-constexpr std::uint32_t kPtLoad = 1, kPtDynamic = 2;
-constexpr std::uint64_t kDtNull = 0, kDtRela = 7, kDtRelaSz = 8, kDtInit = 12;
-constexpr std::uint32_t kRelRelative = 8;
+constexpr std::uint32_t kPtLoad = 1, kPtDynamic = 2, kPtSceDynlibData = 0x61000000u;
+constexpr std::uint64_t kDtNull = 0, kDtPltRelSz = 2, kDtStrTab = 5, kDtSymTab = 6,
+                        kDtRela = 7, kDtRelaSz = 8, kDtInit = 12, kDtJmpRel = 23,
+                        kDtInitArray = 25, kDtInitArraySz = 27;
+constexpr std::uint64_t kDtSceJmpRel = 0x61000029ull, kDtScePltRelSz = 0x6100002dull,
+                        kDtSceRela = 0x6100002full, kDtSceRelaSz = 0x61000031ull,
+                        kDtSceStrTab = 0x61000035ull, kDtSceSymTab = 0x61000039ull,
+                        kDtSceSymTabSz = 0x6100003full;
+constexpr std::uint32_t kRel64 = 1, kRelGlobDat = 6, kRelJmpSlot = 7, kRelRelative = 8;
 
 std::uint64_t align_up(std::uint64_t v, std::uint64_t a)
 { return a ? (v + a - 1) / a * a : v; }
+
+std::uint64_t align_down(std::uint64_t v, std::uint64_t a)
+{ return a ? (v & ~(a - 1)) : v; }
+
+// Unwrap an uncompressed PS5/PS4 FSELF (54 14 F5 EE / 4F 15 3D 1D) into a flat
+// ELF64 image in memory; pass raw \x7fELF files through unchanged.
+bool unwrap_fself_to_elf(const std::vector<unsigned char> &raw,
+                         std::vector<unsigned char> &elf_out,
+                         std::string *why)
+{
+    if (raw.size() < sizeof(Elf64EhdrMini))
+    {
+        if (why) *why = "file too small";
+        return false;
+    }
+    if (std::memcmp(raw.data(), "\x7f""ELF", 4) == 0)
+    {
+        elf_out = raw;
+        return true;
+    }
+    const bool is_ps5_self = (raw[0] == 0x54 && raw[1] == 0x14 && raw[2] == 0xF5 && raw[3] == 0xEE);
+    const bool is_ps4_self = (raw[0] == 0x4F && raw[1] == 0x15 && raw[2] == 0x3D && raw[3] == 0x1D);
+    if (!is_ps5_self && !is_ps4_self)
+    {
+        if (why) *why = "not an ELF or SELF/FSELF container";
+        return false;
+    }
+    std::uint16_t num_entries = 0;
+    std::memcpy(&num_entries, raw.data() + 24, sizeof num_entries);
+    const std::size_t elf_off = 32u + static_cast<std::size_t>(num_entries) * 32u;
+    if (num_entries == 0 || num_entries > 128 || elf_off + sizeof(Elf64EhdrMini) > raw.size())
+    {
+        if (why) *why = "invalid SELF entry table";
+        return false;
+    }
+    if (std::memcmp(raw.data() + elf_off, "\x7f""ELF", 4) != 0)
+    {
+        if (why) *why = "embedded ELF header missing in SELF";
+        return false;
+    }
+    Elf64EhdrMini eh{};
+    std::memcpy(&eh, raw.data() + elf_off, sizeof eh);
+    if (eh.phentsize != sizeof(Elf64PhdrMini) || eh.phnum == 0 || eh.phnum > 64 ||
+        eh.phoff + static_cast<std::uint64_t>(eh.phnum) * eh.phentsize > raw.size() - elf_off)
+    {
+        if (why) *why = "invalid embedded ELF program headers";
+        return false;
+    }
+
+    std::vector<Elf64PhdrMini> phdrs(eh.phnum);
+    std::uint64_t out_size = eh.phoff + static_cast<std::uint64_t>(eh.phnum) * eh.phentsize;
+    for (unsigned i = 0; i < eh.phnum; ++i)
+    {
+        std::memcpy(&phdrs[i], raw.data() + elf_off + eh.phoff + static_cast<std::size_t>(i) * eh.phentsize,
+                    sizeof(Elf64PhdrMini));
+        if (phdrs[i].filesz > 0 && phdrs[i].offset + phdrs[i].filesz > out_size)
+            out_size = phdrs[i].offset + phdrs[i].filesz;
+    }
+    if (out_size == 0 || out_size > (64u << 20))
+    {
+        if (why) *why = "unwrapped ELF size out of bounds";
+        return false;
+    }
+
+    elf_out.assign(static_cast<std::size_t>(out_size), 0);
+    const std::size_t hdr_copy = static_cast<std::size_t>(eh.phoff + static_cast<std::uint64_t>(eh.phnum) * eh.phentsize);
+    std::memcpy(elf_out.data(), raw.data() + elf_off, hdr_copy);
+
+    unsigned copied_segs = 0;
+    for (unsigned i = 0; i < num_entries; ++i)
+    {
+        const std::size_t eoff = 32u + static_cast<std::size_t>(i) * 32u;
+        std::uint64_t props = 0, seg_off = 0, seg_fsz = 0, seg_msz = 0;
+        std::memcpy(&props, raw.data() + eoff + 0, 8);
+        std::memcpy(&seg_off, raw.data() + eoff + 8, 8);
+        std::memcpy(&seg_fsz, raw.data() + eoff + 16, 8);
+        std::memcpy(&seg_msz, raw.data() + eoff + 24, 8);
+        (void)seg_msz;
+        // Data blocks have has_blocks (bit 11). Refuse encrypted (bit 1) or compressed (bit 3).
+        if ((props & (1ull << 11)) == 0)
+            continue;
+        if ((props & ((1ull << 1) | (1ull << 3))) != 0)
+        {
+            if (why) *why = "encrypted or compressed SELF cannot be manual-mapped";
+            return false;
+        }
+        const unsigned ph_idx = static_cast<unsigned>((props >> 20) & 0xFFFu);
+        if (ph_idx >= phdrs.size())
+            continue;
+        const auto &ph = phdrs[ph_idx];
+        const std::uint64_t n = std::min<std::uint64_t>(seg_fsz, ph.filesz);
+        if (n == 0)
+            continue;
+        if (seg_off + n > raw.size() || ph.offset + n > elf_out.size())
+        {
+            if (why) *why = "SELF segment bounds overflow";
+            return false;
+        }
+        std::memcpy(elf_out.data() + ph.offset, raw.data() + seg_off, static_cast<std::size_t>(n));
+        ++copied_segs;
+    }
+    if (copied_segs == 0)
+    {
+        if (why) *why = "SELF contained no unencrypted data segments";
+        return false;
+    }
+    return true;
 }
 
-std::string manual_map_module(int pid, const std::string &path)
+struct ManualMapOutcome
 {
-    std::string out;
+    bool ok = false;
+    bool thread_started = false;
+    std::intptr_t ctx_page = 0;
+    std::uint64_t entry_addr = 0;
+    std::string trace;
+    std::string error;
+};
+
+// Core manual mapper (requires caller to hold PT_ATTACH on pid).
+// Supports raw ELF64/OELF as well as uncompressed PS5/PS4 FSELF containers,
+// both DT_RELA and DT_JMPREL (including R_X86_64_JMP_SLOT), and SCE dynamic tags.
+ManualMapOutcome manual_map_attached(int pid, const std::string &path)
+{
+    ManualMapOutcome res;
     char line[220];
     FILE *fp = std::fopen(path.c_str(), "rb");
     if (!fp)
-        return "error cannot open " + path + "\n";
+    {
+        res.error = "cannot open " + path;
+        res.trace = "error " + res.error + "\n";
+        return res;
+    }
     std::fseek(fp, 0, SEEK_END);
     const long size = std::ftell(fp);
     std::fseek(fp, 0, SEEK_SET);
     if (size <= 0 || size > (32 << 20))
     {
         std::fclose(fp);
-        return "error implausible module size\n";
+        res.error = "implausible module size";
+        res.trace = "error " + res.error + "\n";
+        return res;
     }
-    std::vector<unsigned char> image(static_cast<std::size_t>(size));
-    const bool read_ok = std::fread(image.data(), 1, image.size(), fp) == image.size();
+    std::vector<unsigned char> raw(static_cast<std::size_t>(size));
+    const bool read_ok = std::fread(raw.data(), 1, raw.size(), fp) == raw.size();
     std::fclose(fp);
     if (!read_ok)
-        return "error short read\n";
+    {
+        res.error = "short read";
+        res.trace = "error " + res.error + "\n";
+        return res;
+    }
+
+    std::vector<unsigned char> image;
+    std::string unwrap_err;
+    if (!unwrap_fself_to_elf(raw, image, &unwrap_err))
+    {
+        res.error = unwrap_err;
+        res.trace = "error " + unwrap_err + "\n";
+        return res;
+    }
 
     const auto *eh = reinterpret_cast<const Elf64EhdrMini *>(image.data());
-    if (image.size() < sizeof *eh || std::memcmp(eh->ident, "\x7f""ELF", 4) != 0)
-        return "error not an ELF (expected the extracted .prx)\n";
     std::snprintf(line, sizeof line, "elf entry=0x%llx phnum=%u phentsize=%u\n",
                   static_cast<unsigned long long>(eh->entry),
                   static_cast<unsigned>(eh->phnum), static_cast<unsigned>(eh->phentsize));
-    out += line;
+    res.trace += line;
     if (eh->phoff + static_cast<std::uint64_t>(eh->phnum) * eh->phentsize > image.size())
-        return out + "error phdr table outside the file\n";
+    {
+        res.error = "phdr table outside image";
+        res.trace += "error " + res.error + "\n";
+        return res;
+    }
 
-    // Address span of all PT_LOAD segments.
-    std::uint64_t span = 0, span_align = 1;
+    std::uint64_t span = 0;
+    std::uint64_t dynlib_data_off = 0, dynlib_data_sz = 0;
     for (unsigned i = 0; i < eh->phnum; ++i)
     {
         const auto *ph = reinterpret_cast<const Elf64PhdrMini *>(
             image.data() + eh->phoff + static_cast<std::uint64_t>(i) * eh->phentsize);
-        if (ph->type != kPtLoad) continue;
+        if (ph->type == kPtSceDynlibData)
+        {
+            dynlib_data_off = ph->offset;
+            dynlib_data_sz = ph->filesz;
+        }
+        if (ph->type != kPtLoad || ph->memsz == 0) continue;
         span = std::max(span, ph->vaddr + ph->memsz);
-        span_align = std::max<std::uint64_t>(span_align, ph->align);
     }
     if (span == 0)
-        return out + "error no PT_LOAD segments\n";
+    {
+        res.error = "no PT_LOAD segments";
+        res.trace += "error " + res.error + "\n";
+        return res;
+    }
     span = align_up(span, 0x4000);
 
     const auto base = pt_mmap(pid, static_cast<std::size_t>(span), PROT_READ | PROT_WRITE);
     if (base == -1)
-        return out + "error mmap " + g_transport_error + "\n";
+    {
+        res.error = "mmap failed: " + g_transport_error;
+        res.trace += "error " + res.error + "\n";
+        return res;
+    }
+    const auto cleanup_base = [&]()
+    {
+        if (g_frame_clean)
+            (void)pt_munmap(pid, base, static_cast<std::size_t>(span));
+    };
+
     std::snprintf(line, sizeof line, "mapped base=0x%llx span=0x%llx\n",
                   static_cast<unsigned long long>(base),
                   static_cast<unsigned long long>(span));
-    out += line;
+    res.trace += line;
     const auto B = static_cast<std::uint64_t>(base);
 
-    // Copy each segment, then apply its final protection.
+    // 1. Copy all PT_LOAD segments while mapping is RW.
     for (unsigned i = 0; i < eh->phnum; ++i)
     {
         const auto *ph = reinterpret_cast<const Elf64PhdrMini *>(
             image.data() + eh->phoff + static_cast<std::uint64_t>(i) * eh->phentsize);
-        if (ph->type != kPtLoad) continue;
-        if (ph->filesz && pt_copyin(pid, image.data() + ph->offset,
-                                    static_cast<std::intptr_t>(B + ph->vaddr),
-                                    static_cast<std::size_t>(ph->filesz)) != 0)
-            return out + "error segment copy failed\n";
-        int prot = 0;
-        if (ph->flags & 4) prot |= PROT_READ;
-        if (ph->flags & 2) prot |= PROT_WRITE;
-        if (ph->flags & 1) prot |= PROT_EXEC;
-        if (prot == 0) prot = PROT_READ;
-        if (pt_mprotect(pid, static_cast<std::intptr_t>(B + align_up(ph->vaddr, 0x4000)),
-                        static_cast<std::size_t>(align_up(ph->memsz, 0x4000)), prot) != 0)
-            return out + "error mprotect failed\n";
-        std::snprintf(line, sizeof line, "  seg va=0x%llx fsz=0x%llx prot=0x%x\n",
-                      static_cast<unsigned long long>(ph->vaddr),
-                      static_cast<unsigned long long>(ph->filesz), prot);
-        out += line;
-    }
-
-    // String table, for the import NIDs of symbol-based relocations.
-    std::uint64_t strtab_va = 0, symtab_va = 0;
-    for (unsigned i = 0; i < eh->phnum; ++i)
-    {
-        const auto *ph = reinterpret_cast<const Elf64PhdrMini *>(
-            image.data() + eh->phoff + static_cast<std::uint64_t>(i) * eh->phentsize);
-        if (ph->type != kPtDynamic) continue;
-        for (std::uint64_t o = 0; o + 16 <= ph->filesz; o += 16)
+        if (ph->type != kPtLoad || ph->memsz == 0) continue;
+        if (ph->filesz > 0)
         {
-            std::uint64_t tag = 0, val = 0;
-            std::memcpy(&tag, image.data() + ph->offset + o, 8);
-            std::memcpy(&val, image.data() + ph->offset + o + 8, 8);
-            if (tag == kDtNull) break;
-            if (tag == 5) strtab_va = val;
-            else if (tag == 6) symtab_va = val;
+            if (ph->offset + ph->filesz > image.size() ||
+                pt_copyin(pid, image.data() + ph->offset,
+                          static_cast<std::intptr_t>(B + ph->vaddr),
+                          static_cast<std::size_t>(ph->filesz)) != 0)
+            {
+                cleanup_base();
+                res.error = "segment copy failed";
+                res.trace += "error " + res.error + "\n";
+                return res;
+            }
         }
     }
 
-    // Relocations: only R_X86_64_RELATIVE at this stage.
-    std::uint64_t rela_va = 0, rela_sz = 0, init_va = 0;
+    // 2. Parse PT_DYNAMIC (supports standard ELF tags + Sony DT_SCE_* tags).
+    std::uint64_t strtab_va = 0, symtab_va = 0, symtab_sz = 0, rela_va = 0, rela_sz = 0,
+                  jmprel_va = 0, pltrel_sz = 0, init_va = 0, init_arr_va = 0, init_arr_sz = 0;
+    bool sce_dyn_offsets = false;
     for (unsigned i = 0; i < eh->phnum; ++i)
     {
         const auto *ph = reinterpret_cast<const Elf64PhdrMini *>(
             image.data() + eh->phoff + static_cast<std::uint64_t>(i) * eh->phentsize);
         if (ph->type != kPtDynamic) continue;
-        for (std::uint64_t o = 0; o + 16 <= ph->filesz; o += 16)
+        for (std::uint64_t o = 0; o + 16 <= ph->filesz && ph->offset + o + 16 <= image.size(); o += 16)
         {
             std::uint64_t tag = 0, val = 0;
             std::memcpy(&tag, image.data() + ph->offset + o, 8);
             std::memcpy(&val, image.data() + ph->offset + o + 8, 8);
             if (tag == kDtNull) break;
-            if (tag == kDtRela) rela_va = val;
+            if (tag == kDtStrTab) strtab_va = val;
+            else if (tag == kDtSymTab) symtab_va = val;
+            else if (tag == kDtRela) rela_va = val;
             else if (tag == kDtRelaSz) rela_sz = val;
+            else if (tag == kDtJmpRel) jmprel_va = val;
+            else if (tag == kDtPltRelSz) pltrel_sz = val;
             else if (tag == kDtInit) init_va = val;
+            else if (tag == kDtInitArray) init_arr_va = val;
+            else if (tag == kDtInitArraySz) init_arr_sz = val;
+            else if (tag == kDtSceStrTab && strtab_va == 0) { strtab_va = val; sce_dyn_offsets = true; }
+            else if (tag == kDtSceSymTab && symtab_va == 0) { symtab_va = val; sce_dyn_offsets = true; }
+            else if (tag == kDtSceSymTabSz && symtab_sz == 0) { symtab_sz = val; }
+            else if (tag == kDtSceRela && rela_va == 0) { rela_va = val; sce_dyn_offsets = true; }
+            else if (tag == kDtSceRelaSz && rela_sz == 0) { rela_sz = val; }
+            else if (tag == kDtSceJmpRel && jmprel_va == 0) { jmprel_va = val; sce_dyn_offsets = true; }
+            else if (tag == kDtScePltRelSz && pltrel_sz == 0) { pltrel_sz = val; }
         }
     }
-    unsigned relocs = 0, skipped = 0, imports = 0, unresolved = 0;
-    if (rela_va && rela_sz)
+
+    const auto dyn_to_file_off = [&](std::uint64_t addr, bool *ok_out = nullptr) -> std::uint64_t
     {
-        // Translate the RELA virtual address to a file offset through PT_LOAD.
-        std::uint64_t rela_off = 0;
+        if (ok_out) *ok_out = false;
+        if (sce_dyn_offsets && dynlib_data_sz > 0 && addr < dynlib_data_sz &&
+            dynlib_data_off + addr < image.size())
+        {
+            if (ok_out) *ok_out = true;
+            return dynlib_data_off + addr;
+        }
         for (unsigned i = 0; i < eh->phnum; ++i)
         {
             const auto *ph = reinterpret_cast<const Elf64PhdrMini *>(
                 image.data() + eh->phoff + static_cast<std::uint64_t>(i) * eh->phentsize);
-            if (ph->type == kPtLoad && rela_va >= ph->vaddr &&
-                rela_va < ph->vaddr + ph->filesz)
+            if (ph->type == kPtLoad && addr >= ph->vaddr && addr < ph->vaddr + ph->filesz)
             {
-                rela_off = ph->offset + (rela_va - ph->vaddr);
-                break;
-            }
-        }
-        if (rela_off == 0)
-            return out + "error RELA address not inside any PT_LOAD\n";
-        // Symbol names live in the string table; each SCE import is encoded as
-        // "<NID>#<libLetter>#<moduleLetter>", e.g. "wzvqT4UqKX8#A#B".
-        const auto read_nid = [&](std::uint64_t name_off) -> std::string
-        {
-            if (strtab_va == 0) return {};
-            std::uint64_t so = 0;
-            for (unsigned i = 0; i < eh->phnum; ++i)
-            {
-                const auto *ph = reinterpret_cast<const Elf64PhdrMini *>(
-                    image.data() + eh->phoff + static_cast<std::uint64_t>(i) * eh->phentsize);
-                if (ph->type == kPtLoad && strtab_va >= ph->vaddr &&
-                    strtab_va < ph->vaddr + ph->filesz)
+                const std::uint64_t fo = ph->offset + (addr - ph->vaddr);
+                if (fo < image.size())
                 {
-                    so = ph->offset + (strtab_va - ph->vaddr) + name_off;
-                    break;
-                }
-            }
-            if (so == 0 || so >= image.size()) return {};
-            std::string s;
-            while (so < image.size() && image[so] && s.size() < 64)
-                s.push_back(static_cast<char>(image[so++]));
-            const auto hash = s.find('#');
-            return hash == std::string::npos ? s : s.substr(0, hash);
-        };
-        std::uint64_t sym_off = 0;
-        if (symtab_va)
-        {
-            for (unsigned i = 0; i < eh->phnum; ++i)
-            {
-                const auto *ph = reinterpret_cast<const Elf64PhdrMini *>(
-                    image.data() + eh->phoff + static_cast<std::uint64_t>(i) * eh->phentsize);
-                if (ph->type == kPtLoad && symtab_va >= ph->vaddr &&
-                    symtab_va < ph->vaddr + ph->filesz)
-                {
-                    sym_off = ph->offset + (symtab_va - ph->vaddr);
-                    break;
+                    if (ok_out) *ok_out = true;
+                    return fo;
                 }
             }
         }
-        // Resolve a NID by trying libkernel first, then the target's module
-        // handles in order. Cheap: kernel-side lookups only.
-        const auto resolve_nid = [&](const std::string &nid) -> std::uint64_t
-        {
-            if (nid.empty()) return 0;
-            if (const auto at = kernel_dynlib_resolve(pid, 0x2001, nid.c_str()))
+        return 0;
+    };
+
+    bool str_ok = false, sym_ok = false;
+    const std::uint64_t str_base = dyn_to_file_off(strtab_va, &str_ok);
+    const std::uint64_t sym_off = dyn_to_file_off(symtab_va, &sym_ok);
+
+    const auto read_nid = [&](std::uint64_t name_off) -> std::string
+    {
+        if (!str_ok) return {};
+        std::uint64_t so = str_base + name_off;
+        if (so >= image.size()) return {};
+        std::string s;
+        while (so < image.size() && image[so] && s.size() < 64)
+            s.push_back(static_cast<char>(image[so++]));
+        const auto hash = s.find('#');
+        return hash == std::string::npos ? s : s.substr(0, hash);
+    };
+
+    const auto resolve_nid = [&](const std::string &nid) -> std::uint64_t
+    {
+        if (nid.empty()) return 0;
+        if (const auto at = kernel_dynlib_resolve(pid, 0x2001, nid.c_str()))
+            return static_cast<std::uint64_t>(at);
+        for (std::uint32_t h = 1; h <= 0x400; ++h)
+            if (const auto at = kernel_dynlib_resolve(pid, h, nid.c_str()))
                 return static_cast<std::uint64_t>(at);
-            for (std::uint32_t h = 1; h <= 0x400; ++h)
-                if (const auto at = kernel_dynlib_resolve(pid, h, nid.c_str()))
-                    return static_cast<std::uint64_t>(at);
-            return 0;
-        };
-        // Load a providing module inside the game when an import cannot be
-        // resolved. A library the game has not loaded exports nothing, so the
-        // relocation would stay zero and the first call would fault.
-        const auto load_module_in_game = [&](const char *name) -> bool
+        return 0;
+    };
+
+    const auto load_module_in_game = [&](const char *name) -> bool
+    {
+        const auto fn = pt_resolve(pid, "wzvqT4UqKX8"); // sceKernelLoadStartModule
+        if (fn == 0) return false;
+        const auto page = pt_mmap(pid, kLoadPageSize, PROT_READ | PROT_WRITE);
+        if (page == -1) return false;
+        if (pt_copyin(pid, name, page, std::strlen(name) + 1) != 0) return false;
+        const std::uint64_t args[6] = {static_cast<std::uint64_t>(page), 0, 0, 0, 0, 0};
+        std::uint64_t raw_rc = 0;
+        const bool ok = pt_call(pid, fn, args, &raw_rc) &&
+                        static_cast<std::int64_t>(static_cast<std::int32_t>(raw_rc)) > 0;
+        if (g_frame_clean)
+            (void)pt_munmap(pid, page, kLoadPageSize);
+        return ok;
+    };
+    const char *kProviderModules[] = {
+        "/system/common/lib/libSceNpManager.prx",
+        "/app0/sce_module/libSceNpManager.prx",
+        "/system/common/lib/libSceNpCommon.prx",
+    };
+    bool tried_providers = false;
+
+    // 3. Apply BOTH DT_RELA and DT_JMPREL relocations while segments are RW.
+    unsigned relocs = 0, skipped = 0, imports = 0, unresolved = 0;
+    const auto apply_rela_table = [&](std::uint64_t tbl_va, std::uint64_t tbl_sz) -> bool
+    {
+        if (tbl_sz == 0)
+            return true;
+        bool off_ok = false;
+        const std::uint64_t tbl_off = dyn_to_file_off(tbl_va, &off_ok);
+        if (!off_ok || tbl_off + tbl_sz > image.size())
         {
-            const auto fn = pt_resolve(pid, "wzvqT4UqKX8");   // sceKernelLoadStartModule
-            if (fn == 0) return false;
-            const auto page = pt_mmap(pid, kLoadPageSize, PROT_READ | PROT_WRITE);
-            if (page == -1) return false;
-            if (pt_copyin(pid, name, page, std::strlen(name) + 1) != 0) return false;
-            const std::uint64_t args[6] = {static_cast<std::uint64_t>(page), 0, 0, 0, 0, 0};
-            std::uint64_t raw = 0;
-            return pt_call(pid, fn, args, &raw) && static_cast<std::int64_t>(
-                static_cast<std::int32_t>(raw)) > 0;
-        };
-        const char *kProviderModules[] = {
-            "/system/common/lib/libSceNpManager.prx",
-            "/app0/sce_module/libSceNpManager.prx",
-            "/system/common/lib/libSceNpCommon.prx",
-        };
-        bool tried_providers = false;
-        for (std::uint64_t o = 0; o + sizeof(Elf64RelaMini) <= rela_sz; o += sizeof(Elf64RelaMini))
+            res.error = "RELA/JMPREL table outside image";
+            res.trace += "error " + res.error + "\n";
+            return false;
+        }
+        for (std::uint64_t o = 0; o + sizeof(Elf64RelaMini) <= tbl_sz; o += sizeof(Elf64RelaMini))
         {
-            const auto *r = reinterpret_cast<const Elf64RelaMini *>(image.data() + rela_off + o);
+            const auto *r = reinterpret_cast<const Elf64RelaMini *>(image.data() + tbl_off + o);
             const auto type = static_cast<std::uint32_t>(r->info);
             if (type == kRelRelative)
             {
                 const std::uint64_t value = B + static_cast<std::uint64_t>(r->addend);
                 if (pt_copyin(pid, &value, static_cast<std::intptr_t>(B + r->offset), 8) != 0)
-                    return out + "error relative relocation write failed\n";
+                {
+                    res.error = "relative relocation write failed";
+                    res.trace += "error " + res.error + "\n";
+                    return false;
+                }
                 ++relocs;
                 continue;
             }
-            // R_X86_64_64 (1) and R_X86_64_GLOB_DAT (6): write the resolved
-            // import address (plus the addend for type 1).
-            if (type == 1 || type == 6)
+            if (type == kRel64 || type == kRelGlobDat || type == kRelJmpSlot)
             {
                 const std::uint64_t sym_index = r->info >> 32;
-                std::uint64_t name_off = 0;
-                if (sym_off)
+                std::uint32_t name_off = 0;
+                if (sym_ok && sym_off + sym_index * 24 + 4 <= image.size())
                     std::memcpy(&name_off, image.data() + sym_off + sym_index * 24, 4);
                 const std::string nid = read_nid(name_off);
                 std::uint64_t at = resolve_nid(nid);
                 if (at == 0 && !tried_providers)
                 {
-                    // A library the game never loaded exports nothing. Load the
-                    // candidate providers once, then resolve everything again.
                     tried_providers = true;
                     for (const char *provider : kProviderModules)
                         (void)load_module_in_game(provider);
-                }
-                if (at == 0)
                     at = resolve_nid(nid);
+                }
                 if (at == 0)
                 {
                     ++unresolved;
-                    std::snprintf(line, sizeof line, "  UNRESOLVED %s (off=0x%llx)\n",
-                                  nid.c_str(), static_cast<unsigned long long>(r->offset));
-                    out += line;
+                    std::snprintf(line, sizeof line, "  UNRESOLVED %s (type=%u off=0x%llx)\n",
+                                  nid.c_str(), static_cast<unsigned>(type),
+                                  static_cast<unsigned long long>(r->offset));
+                    res.trace += line;
                     continue;
                 }
-                const std::uint64_t value = type == 1
+                const std::uint64_t value = (type == kRel64)
                     ? at + static_cast<std::uint64_t>(r->addend) : at;
                 if (pt_copyin(pid, &value, static_cast<std::intptr_t>(B + r->offset), 8) != 0)
-                    return out + "error import relocation write failed\n";
+                {
+                    res.error = "import relocation write failed";
+                    res.trace += "error " + res.error + "\n";
+                    return false;
+                }
                 ++imports;
                 continue;
             }
             ++skipped;
         }
+        return true;
+    };
+
+    if (!apply_rela_table(rela_va, rela_sz) || !apply_rela_table(jmprel_va, pltrel_sz))
+    {
+        cleanup_base();
+        return res;
     }
+
     std::snprintf(line, sizeof line,
                   "relocs relative=%u imports=%u unresolved=%u skipped=%u init=0x%llx\n",
                   relocs, imports, unresolved, skipped,
                   static_cast<unsigned long long>(init_va));
-    out += line;
+    res.trace += line;
 
-    // For a module built as a PRX, e_entry IS module_start; DT_INIT points at
-    // the CRT init instead. Prefer e_entry, fall back to DT_INIT.
     if (unresolved != 0)
     {
-        std::snprintf(line, sizeof line,
-                      "refusing to start: %u unresolved import(s) would be null calls\n", unresolved);
-        out += line;
-        return out;
+        cleanup_base();
+        res.error = "manual-map refused: " + std::to_string(unresolved) + " unresolved import(s)";
+        res.trace += res.error + "\n";
+        return res;
     }
-    const std::uint64_t entry_va = eh->entry ? eh->entry : init_va;
+
+    std::uint64_t entry_va = eh->entry ? eh->entry : init_va;
+    // Fallback for Sony PRXs that export module_start (NID "BaOKcng8g88") via
+    // DT_SYMTAB or initialize via DT_INIT_ARRAY rather than e_entry / DT_INIT.
+    if (entry_va == 0 && sym_ok && str_ok)
+    {
+        const std::uint64_t max_sym_bytes = symtab_sz > 0 ? symtab_sz : 65536ull;
+        for (std::uint64_t o = 24; o + 24 <= max_sym_bytes && sym_off + o + 24 <= image.size(); o += 24)
+        {
+            std::uint32_t st_name = 0;
+            std::uint64_t st_value = 0;
+            std::memcpy(&st_name, image.data() + sym_off + o, 4);
+            std::memcpy(&st_value, image.data() + sym_off + o + 8, 8);
+            if (st_value == 0 || st_value >= span)
+                continue;
+            const std::string sym_nid = read_nid(st_name);
+            if (sym_nid == "BaOKcng8g88" || sym_nid == "module_start" || sym_nid == "gAjvCUHeAbE")
+            {
+                entry_va = st_value;
+                break;
+            }
+        }
+    }
+    if (entry_va == 0 && init_arr_va != 0 && init_arr_sz >= 8)
+    {
+        std::uint64_t first_fn = 0;
+        if (pt_copyout(pid, static_cast<std::intptr_t>(B + init_arr_va), &first_fn, 8) == 0 &&
+            first_fn >= B && first_fn < B + span)
+            entry_va = first_fn - B;
+    }
     if (entry_va == 0)
-        return out + "error no entry and no DT_INIT\n";
-    // Run the entry on a NEW thread rather than single-stepping it: a menu's
-    // init installs hooks and may block, so waiting for a return boundary would
-    // stall the frame budget and leave the game suspended. The stub calls
-    // fn(arg0) and stores the result, so the thread reports its own outcome.
-    const auto create_fn = pt_resolve(pid, "OxhIB8LB-PQ");   // pthread_create
+    {
+        cleanup_base();
+        res.error = "no entry, DT_INIT, module_start export, or DT_INIT_ARRAY";
+        res.trace += "error " + res.error + "\n";
+        return res;
+    }
+
+    // 4. Apply final per-segment page protections (properly page-aligned down).
+    for (unsigned i = 0; i < eh->phnum; ++i)
+    {
+        const auto *ph = reinterpret_cast<const Elf64PhdrMini *>(
+            image.data() + eh->phoff + static_cast<std::uint64_t>(i) * eh->phentsize);
+        if (ph->type != kPtLoad || ph->memsz == 0) continue;
+        int prot = 0;
+        if (ph->flags & 4) prot |= PROT_READ;
+        if (ph->flags & 2) prot |= PROT_WRITE;
+        if (ph->flags & 1) prot |= PROT_EXEC;
+        if (prot == 0) prot = PROT_READ;
+        const std::uint64_t va_lo = align_down(ph->vaddr, 0x4000);
+        const std::uint64_t len = align_up((ph->vaddr - va_lo) + ph->memsz, 0x4000);
+        if (pt_mprotect(pid, static_cast<std::intptr_t>(B + va_lo),
+                        static_cast<std::size_t>(len), prot) != 0)
+        {
+            cleanup_base();
+            res.error = "mprotect failed";
+            res.trace += "error " + res.error + "\n";
+            return res;
+        }
+        std::snprintf(line, sizeof line, "  seg va=0x%llx fsz=0x%llx prot=0x%x\n",
+                      static_cast<unsigned long long>(ph->vaddr),
+                      static_cast<unsigned long long>(ph->filesz), prot);
+        res.trace += line;
+    }
+
+    // 5. Launch entry on a new thread inside the game process via pthread_create.
+    const auto create_fn = pt_resolve(pid, "OxhIB8LB-PQ"); // pthread_create
     if (create_fn == 0)
-        return out + "error pthread_create NID unresolved\n";
+    {
+        cleanup_base();
+        res.error = "pthread_create NID unresolved";
+        res.trace += "error " + res.error + "\n";
+        return res;
+    }
     const auto ctx_page = pt_mmap(pid, kLoadPageSize, PROT_READ | PROT_WRITE);
     const auto code_page = pt_mmap(pid, kLoadPageSize, PROT_READ | PROT_WRITE);
     const auto out_page = pt_mmap(pid, kLoadPageSize, PROT_READ | PROT_WRITE);
     if (ctx_page == -1 || code_page == -1 || out_page == -1)
-        return out + "error cannot allocate loader thread pages\n";
+    {
+        if (ctx_page > 0 && g_frame_clean) (void)pt_munmap(pid, ctx_page, kLoadPageSize);
+        if (code_page > 0 && g_frame_clean) (void)pt_munmap(pid, code_page, kLoadPageSize);
+        if (out_page > 0 && g_frame_clean) (void)pt_munmap(pid, out_page, kLoadPageSize);
+        cleanup_base();
+        res.error = "cannot allocate loader thread pages";
+        res.trace += "error " + res.error + "\n";
+        return res;
+    }
 
     RemoteLoadContext ctx{B + entry_va, 0, kLoadPending};
     if (pt_copyin(pid, &ctx, ctx_page, sizeof ctx) != 0 ||
-        pt_copyin(pid, kLoadThreadStub.data(), code_page, kLoadThreadStub.size()) != 0)
-        return out + "error cannot stage loader thread\n";
-    if (pt_mprotect(pid, code_page, kLoadPageSize, PROT_READ | PROT_EXEC) != 0)
-        return out + "error cannot make loader thread runnable\n";
+        pt_copyin(pid, kLoadThreadStub.data(), code_page, kLoadThreadStub.size()) != 0 ||
+        pt_mprotect(pid, code_page, kLoadPageSize, PROT_READ | PROT_EXEC) != 0)
+    {
+        if (g_frame_clean)
+        {
+            (void)pt_munmap(pid, ctx_page, kLoadPageSize);
+            (void)pt_munmap(pid, code_page, kLoadPageSize);
+            (void)pt_munmap(pid, out_page, kLoadPageSize);
+        }
+        cleanup_base();
+        res.error = "cannot stage loader thread";
+        res.trace += "error " + res.error + "\n";
+        return res;
+    }
 
     std::uint64_t rc = 0;
     const std::uint64_t cargs[6] = {
         static_cast<std::uint64_t>(out_page), 0,
         static_cast<std::uint64_t>(code_page), static_cast<std::uint64_t>(ctx_page), 0, 0};
+    res.thread_started = true;
     if (!pt_call(pid, create_fn, cargs, &rc))
-        return out + "pthread_create call failed: " + g_transport_error + "\n";
+    {
+        res.error = "pthread_create call failed: " + g_transport_error;
+        res.trace += res.error + "\n";
+        return res;
+    }
+    if (rc != 0)
+    {
+        res.thread_started = false;
+        if (g_frame_clean)
+        {
+            (void)pt_munmap(pid, ctx_page, kLoadPageSize);
+            (void)pt_munmap(pid, code_page, kLoadPageSize);
+            (void)pt_munmap(pid, out_page, kLoadPageSize);
+        }
+        cleanup_base();
+        res.error = "pthread_create returned " + std::to_string(rc);
+        res.trace += "error " + res.error + "\n";
+        return res;
+    }
+
+    res.ok = true;
+    res.ctx_page = ctx_page;
+    res.entry_addr = B + entry_va;
     std::snprintf(line, sizeof line,
                   "entry=0x%llx started on new thread (create_rc=0x%llx ctx=0x%llx)\n",
                   static_cast<unsigned long long>(B + entry_va),
                   static_cast<unsigned long long>(rc),
                   static_cast<unsigned long long>(ctx_page));
-    out += line;
+    res.trace += line;
+    return res;
+}
+
+InjectResult manual_map_sprx_fallback(int pid, std::intptr_t identity, const std::string &host_path)
+{
+    InjectResult out;
+    const std::string base = host_path.substr(host_path.find_last_of('/') + 1);
+    if (const auto existing = find_manual_loaded(pid, identity, base))
+    {
+        out.ok = true;
+        out.handle = existing;
+        return out;
+    }
+    if (kernel_get_proc(pid) != identity)
+    {
+        out.error = "target process changed before manual-map";
+        return out;
+    }
+    if (sys_ptrace(PT_ATTACH, pid, nullptr, 0) != 0)
+    {
+        out.error = "manual-map ptrace attach failed";
+        return out;
+    }
+    int status = 0;
+    if (!wait_for_stop(pid, &status, 3000))
+    {
+        g_frame_clean = sys_ptrace(PT_DETACH, pid, nullptr, 0) == 0;
+        out.uncertain = !g_frame_clean;
+        out.error = "manual-map wait_for_stop failed";
+        return out;
+    }
+    ManualMapOutcome mm = manual_map_attached(pid, host_path);
+    const bool detached = g_frame_clean ? (sys_ptrace(PT_DETACH, pid, nullptr, 0) == 0) : false;
+    if (!detached)
+    {
+        g_frame_clean = false;
+        out.uncertain = true;
+        out.thread_started = mm.thread_started;
+        out.error = mm.error.empty() ? "manual-map detach failed" : mm.error;
+        return out;
+    }
+    if (!mm.ok)
+    {
+        out.thread_started = mm.thread_started;
+        out.uncertain = mm.thread_started || !g_frame_clean;
+        out.error = mm.error;
+        return out;
+    }
+
+    // Poll module_start return value briefly so plugins that intentionally return
+    // an error (< 0) trigger smart skip-on-error cleanly, while persistent/blocking
+    // mod-menu threads still succeed once confirmed alive.
+    std::int64_t remote = kLoadPending;
+    for (int waited = 0; waited < 1500; waited += 50)
+    {
+        if (kernel_get_proc(pid) != identity)
+        {
+            out.uncertain = true;
+            out.thread_started = true;
+            out.error = "game exited during manual-map module_start";
+            return out;
+        }
+        if (kernel_proc_copyout(pid, mm.ctx_page + offsetof(RemoteLoadContext, result),
+                                &remote, sizeof remote) == 0 &&
+            remote != kLoadPending)
+        {
+            const auto ret32 = static_cast<std::int32_t>(remote);
+            out.raw = ret32;
+            if (ret32 < 0)
+            {
+                out.error = "manual-map module_start returned error (" + std::to_string(ret32) + ")";
+                return out;
+            }
+            break;
+        }
+        ::usleep(50000);
+    }
+
+    out.ok = true;
+    out.handle = record_manual_loaded(pid, identity, base);
     return out;
+}
+} // namespace
+
+std::string manual_map_module(int pid, const std::string &path)
+{
+    return manual_map_attached(pid, path).trace;
 }
 
 
@@ -1350,11 +1991,16 @@ bool kill_game(int pid, std::string *error)
         if (error) *error = "no process";
         return false;
     }
+    // Prefer direct root SIGKILL first (avoids leaving a game stopped under ptrace).
+    if (::kill(pid, SIGKILL) == 0)
+        return true;
     if (sys_ptrace(PT_ATTACH, pid, nullptr, 0) != 0)
     {
         if (error) *error = "attach failed";
         return false;
     }
+    int status = 0;
+    (void)wait_for_stop(pid, &status, 2000);
     // A tracer ends its tracee by detaching with a fatal signal.
     const bool ok = sys_ptrace(PT_DETACH, pid, nullptr, SIGKILL) == 0;
     if (!ok && error) *error = "detach(SIGKILL) failed";
@@ -1396,8 +2042,8 @@ std::string read_game_memory(std::uint64_t addr, std::size_t len, std::string *e
     char line[160];
     for (std::size_t i = 0; i < len; i += 16)
     {
-        int n = std::snprintf(line, sizeof line, "0x%010llx  ",
-                              static_cast<unsigned long long>(addr + i));
+        std::snprintf(line, sizeof line, "0x%010llx  ",
+                      static_cast<unsigned long long>(addr + i));
         out += line;
         for (std::size_t j = 0; j < 16 && i + j < len; ++j)
         {
@@ -1492,7 +2138,6 @@ std::string find_image_and_gate(std::string *error)
     std::uint64_t t[8] = {0};
     if (pt_copyout(pid, static_cast<std::intptr_t>(table), t, sizeof t) != 0)
         return out + "cheat table UNREADABLE\n";
-    const std::uint64_t want[4] = {0x53775C0ull, 0x5377AC0ull, 0x5377D50ull, 0x537780C0ull};
     const std::uint64_t want2[4] = {0x53775C0ull, 0x5377AC0ull, 0x5377D50ull, 0x53780C0ull};
     const int idx[4] = {2, 3, 4, 6};
     int ok = 0;
@@ -1567,7 +2212,50 @@ std::uint32_t loaded_module_handle(int pid, const std::string &path)
         return 0;
     const auto name = path.substr(path.find_last_of('/') + 1);
     std::uint32_t handle = 0;
-    return kernel_dynlib_handle(pid, name.c_str(), &handle) == 0 ? handle : 0;
+    if (kernel_dynlib_handle(pid, name.c_str(), &handle) == 0 && handle != 0)
+        return handle;
+    return find_manual_loaded(pid, kernel_get_proc(pid), name);
+}
+bool game_loader_ready(int pid)
+{
+    if (pid <= 1 || !proc_alive(pid))
+        return false;
+    return pt_resolve(pid, "wzvqT4UqKX8") != 0 && pt_resolve(pid, "OxhIB8LB-PQ") != 0;
+}
+std::string probe_game_state(int pid)
+{
+    if (pid <= 1)
+        return "pid=-1\n";
+    std::string out;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    kinfo_proc kp{};
+    std::size_t sz = sizeof(kp);
+    if (::sysctl(mib, 4, &kp, &sz, nullptr, 0) == 0 && sz >= offsetof(kinfo_proc, ki_comm))
+    {
+        char line[192];
+        std::snprintf(line, sizeof(line),
+                      "kinfo pid=%d stat=%d flag=0x%llx kiflag=0x%llx tdflags=0x%llx\n",
+                      kp.ki_pid, static_cast<int>(kp.ki_stat),
+                      static_cast<unsigned long long>(kp.ki_flag),
+                      static_cast<unsigned long long>(kp.ki_kiflag),
+                      static_cast<unsigned long long>(kp.ki_tdflags));
+        out += line;
+    }
+    Ps5AppInfo info{};
+    const int arc = sceKernelGetAppInfo(pid, &info);
+    char hdr[96];
+    std::snprintf(hdr, sizeof(hdr), "appinfo rc=0x%08x app_id=0x%x tid=%.14s\nhex=",
+                  static_cast<unsigned>(arc), static_cast<unsigned>(info.app_id), info.title_id);
+    out += hdr;
+    const auto *raw_b = reinterpret_cast<const std::uint8_t *>(&info);
+    for (std::size_t i = 0; i < sizeof(info); ++i)
+    {
+        char b[4];
+        std::snprintf(b, sizeof(b), "%02x", raw_b[i]);
+        out += b;
+    }
+    out += "\n";
+    return out;
 }
 bool injection_unresolved()
 {
@@ -1578,12 +2266,106 @@ bool injection_unresolved()
     return held.kernel_object != 0 && kernel_get_proc(held.pid) == held.kernel_object;
 }
 
+#elif defined(MOCK_PS5) // host test harness build using tests/mock_ps5.h
+
+extern "C" {
+MockRuntimeState g_mock_ps5_state = {
+    PTHREAD_MUTEX_INITIALIZER, false, "", -1, 5000, 100, {{0, ""}}, 0, true
+};
+}
+
+std::string process_table()
+{
+    char title[32] = "";
+    int pid = mock_ps5_running_game(title, sizeof(title));
+    if (pid <= 1)
+        return "\n";
+    return std::to_string(pid) + "\teboot.bin\t" + std::string(title) + "\t/mnt/sandbox/" +
+           std::string(title) + "_000/app0/eboot.bin\n";
+}
+std::string describe_wrapper(const std::string &)
+{
+    return "mock console\n";
+}
+std::string describe_wrapper_pid(int)
+{
+    return "mock console\n";
+}
+std::int64_t game_load_path(const std::string &, std::string *error)
+{
+    if (error) *error = "mock console";
+    return 0;
+}
+std::string manual_map(const std::string &, std::string *error)
+{
+    if (error) *error = "mock console";
+    return {};
+}
+std::string read_game_memory(std::uint64_t, std::size_t, std::string *error)
+{
+    if (error) *error = "mock console";
+    return {};
+}
+std::string verify_game_gate(std::string *error)
+{
+    if (error) *error = "mock console";
+    return {};
+}
+std::string find_image_and_gate(std::string *error)
+{
+    if (error) *error = "mock console";
+    return {};
+}
+std::pair<std::string, int> running_game(int *app_id)
+{
+    if (app_id != nullptr)
+        *app_id = -1;
+    char title[32] = "";
+    int pid = mock_ps5_running_game(title, sizeof(title));
+    return {std::string(title), pid};
+}
+int pid_of_title(const std::string &title)
+{
+    return mock_ps5_pid_of_title(title.c_str());
+}
+InjectResult inject_sprx(int pid, const std::string &sprx_path, bool dry_run,
+                         const std::string &expected_title)
+{
+    InjectResult result;
+    uint32_t handle = 0;
+    char err[256] = "";
+    result.ok = mock_ps5_inject_sprx(pid, sprx_path.c_str(), dry_run,
+                                     expected_title.c_str(), &handle, err, sizeof(err));
+    result.handle = handle;
+    result.error = err;
+    return result;
+}
+bool eject_module(int pid, std::uint32_t handle, std::string *error)
+{
+    char err[256] = "";
+    bool ok = mock_ps5_eject_module(pid, handle, err, sizeof(err));
+    if (!ok && error)
+        *error = err;
+    return ok;
+}
+bool kill_game(int pid, std::string *error)
+{
+    char err[256] = "";
+    bool ok = mock_ps5_kill_game(pid, err, sizeof(err));
+    if (!ok && error)
+        *error = err;
+    return ok;
+}
+std::uint32_t loaded_module_handle(int pid, const std::string &path)
+{
+    return mock_ps5_loaded_handle(pid, path.c_str());
+}
+bool game_loader_ready(int pid) { return pid > 1; }
+std::string probe_game_state(int pid) { return "mock pid=" + std::to_string(pid) + "\n"; }
+bool injection_unresolved() { return false; }
+
 #else // host build: no console, so the control path and catalogue still work.
 
-bool injection_available()
-{
-    return false;
-}
 std::string process_table()
 {
     return "console only\n";
@@ -1643,7 +2425,15 @@ bool eject_module(int, std::uint32_t, std::string *error)
         *error = "ejecting needs the console";
     return false;
 }
+bool kill_game(int, std::string *error)
+{
+    if (error)
+        *error = "killing game needs the console";
+    return false;
+}
 std::uint32_t loaded_module_handle(int, const std::string &) { return 0; }
+bool game_loader_ready(int) { return false; }
+std::string probe_game_state(int) { return "console only\n"; }
 bool injection_unresolved() { return false; }
 
 #endif

@@ -1,158 +1,251 @@
-<!-- unleashedapi -->
 <p align="center">
-  <a href="https://unleashedapi.com/?utm_source=github&utm_medium=readme&utm_campaign=stonedmodder&utm_content=ChronicInjector">
-    <img src="https://raw.githubusercontent.com/StonedModder/unleashedapi/main/assets/banner.png" alt="UnleashedAPI — uncensored OpenAI-compatible AI API. Free to start." width="100%">
-  </a><br>
-  <a href="https://unleashedapi.com/?utm_source=github&utm_medium=readme&utm_campaign=stonedmodder&utm_content=ChronicInjector">Made with <strong>UnleashedAPI</strong></a> — uncensored OpenAI-compatible models. Free to start, no prompt logging.
+  <img src="assets/icon0.png" alt="ChronicInjector-WebUI Logo" width="220" />
 </p>
 
-# ChronicInjector
+<h1 align="center">ChronicInjector-WebUI</h1>
 
-ChronicInjector is a standalone payload for a jailbroken PS5 that loads an `.sprx` plugin into a game that is already running, and starts it. You send it to elfldr on port 9021 the same way you send any other payload, then drive it over a small text protocol on port 9188. It needs no HEN, no Toolbox and nothing else resident on the console.
+**ChronicInjector-WebUI** is a standalone PlayStation 5 (FreeBSD/Orbis) SPRX injector payload derived from **ChronicInjector** (`StonedModder/ChronicInjector`) and **sprxinj** (`BlackBearReloaded`), extended with a self-hosted, single-page **Web UI Plugin Manager** embedded directly inside the payload ELF on TCP port `9189` (`/web`).
 
-It is a renamed and modified version of **sprxinj** by BlackBearReloaded. The load mechanism and most of this code come from that project. See [Credits](#credits-and-licence).
+It runs **100% standalone** with no OnionHEN, no `ps5debug-ng`, and no external assets or CDNs—just `kstuff` (and `ShadowMountPlus` if using mounted games) on a jailbroken PS5 (verified live on PS5 FW 13.60).
 
-### Support
+---
 
-Questions and releases are on Discord.
+## Screenshots
 
-<p align="center">
-  <a href="https://discord.gg/4qnxTfXr8E"><img src="media/qr/discord.png" alt="Discord QR" width="120" /></a>
-  &nbsp;&nbsp;&nbsp;
-  <img src="media/qr/btc.png" alt="Bitcoin QR" width="120" />
-  &nbsp;&nbsp;&nbsp;
-  <a href="https://www.patreon.com/c/u4772250"><img src="media/qr/patreon.png" alt="Patreon QR" width="120" /></a>
-  &nbsp;&nbsp;&nbsp;
-  <img src="media/qr/lightning.png" alt="Lightning QR" width="120" />
-</p>
+| Game Library & `RUNNING NOW` Breathing Glow | Per-Game SPRX Profile Manager |
+| :---: | :---: |
+| ![Game Library](media/screenshots/home_library.png) | ![Game Config Modal](media/screenshots/game_config.png) |
 
-| | |
-|---|---|
-| **Discord** | [discord.gg/4qnxTfXr8E](https://discord.gg/4qnxTfXr8E) |
-| **Bitcoin** | `bc1qa9zfgnccajsw8vg7k287qz5a7apf8pefj5jjx5` |
-| **Patreon** | [patreon.com/c/u4772250](https://www.patreon.com/c/u4772250) |
-| **Lightning** | Scan the Lightning QR above |
+| Unified Settings (`Min 3s Boot Delay` & Controls) | Live Millisecond Session Logs & Toast Audit |
+| :---: | :---: |
+| ![Settings General](media/screenshots/settings_general.png) | ![Settings Logs](media/screenshots/settings_logs.png) |
 
-## Why it exists
+---
 
-Loading a plugin into a running game normally means installing a whole toolkit: HEN, a menu, automount, a service. If all you want is "put this `.sprx` into this title and start it", that is a lot of moving parts to keep working across firmware updates.
+## Key Features
 
-ChronicInjector is the single step on its own. It is generic. Nothing in it knows about any particular game. Which plugins belong to which title is a catalogue you edit, and the payload just applies it.
+### 1. Embedded Single-Page Web UI (`http://<PS5_IP>:9189`)
+- **Zero External Dependencies:** Full HTML5, CSS3, Vanilla JavaScript, and your custom logo (`assets/icon0.png` served at `/web/logo.png` & `/favicon.ico`) embedded directly inside the ELF binary.
+- **Smooth, Zero-Lag PS5 Dark Obsidian & Mint-Teal UI:** Compositor-friendly rendering (`contain: layout style paint`, lazy/async game cover decoding, and zero unnecessary DOM rebuilds during background polling) for silky-smooth scrolling on PS5 WebKit, phones, and desktop browsers.
+- **Native PS5 Cursor, Keyboard & Touch/Mouse Controls:**
+  - **PS5 Browser Cursor / Touch / Mouse:** Click any game card, switch, or modal action directly without focus conflicts
+  - **Circle (`○`) / `Esc` / `Backspace`:** Go back (closes dialogs/modals, clears search, or returns to `All`)
+  - **Triangle (`△`) / `R`:** Refresh current view (titles, profile file checks, browser folder, settings, or logs)
+  - **`[` / `]`:** Switch filter pills on keyboard
+- **Home Screen (Game Library):**
+  - Instant search by game title or Title ID (`PPSA*` / `CUSA*`).
+  - Filter pills: **`All`**, **`PS5 (PPSA)`**, **`PS4 (CUSA)`**, and **`Configured`**.
+  - **Crisp Full-Color Library Cards:** Every game displays full-color cover art and bright readable titles on TV, with mint-accented borders and `Active` badges highlighting configured games pinned to the top.
+  - **Card-Level Master Flip Switch:** Shown on configured games (`event.stopPropagation()`), synchronized with the game configuration modal.
+  - **Pinned Running Game Card (`RUNNING NOW`):** The currently running title is pinned to the top with a **living emerald breathing glow animation** and 3 quick-action buttons underneath:
+    - **`Kill Game`** (Red): Cleanly closes the running title via `sceSystemServiceKillApp` (with `SIGKILL` / `ptrace` fallback).
+    - **`Restart`** (Blue): Closes and relaunches the title via `sceSystemServiceLaunchApp` with normal `.sprx` auto-injection.
+    - **`Safe Mode`** (Amber): Sets a volatile in-memory `skip_once_title` flag (never modifies `.ini`), relaunches the game clean with zero `.sprx` injection, and clears the flag automatically once booted.
+- **Game Configuration Modal:**
+  - Header with game icon, human-readable title, Title ID, running PID status, and synchronized Master switch.
+  - **`Browse PS5`** multi-storage file browser (dynamically probes `/data`, `/mnt/usb0`–`/mnt/usb7`, `/mnt/ext0` USB extended, and `/mnt/ext1` M.2 NVMe; supports spaces in paths).
+  - **`Upload File`** direct upload from phone/PC (saves `.sprx` to `/data/sprx-inject/uploads/` with `0755` exec permissions and appends it to the game's profile).
+  - **Ordered `.sprx` Plugin Rows:**
+    - Individual enable/disable flip switch (locked when `File not found`).
+    - Up/Down order arrows (`▲` / `▼`) for strict top-to-bottom load order.
+    - Post-load `DELAY_SECONDS` clock button.
+    - Rename pen icon & separate **Remove (`✕`)** (`.ini` only) vs **Permanent Delete (Trash)** (disk + `.ini`) — both locked (`409 Conflict`) while actively injected.
+    - **Live `Inject` / `Eject` button** with automatic foreground detection and **`Queued`** badge when triggered from the Home Screen or ChronicInjector WebApp while the game runs in the background.
+- **Unified `Settings & Logs` Modal (`Settings` button in header):**
+  - **`General` Tab** (persisted to `/data/sprx-inject/settings.ini`):
+    - **Game Boot Injection Delay (sec):** Default `5s`, **hard minimum `3s` enforced** on both server & UI (runs only after `game_loader_ready` confirms the game's loader is initialized) so plugins are never injected unsafely at `t=0`.
+    - **PS5 Injection Notifications:** Toggle on-screen PS5 injection toasts ON/OFF.
+    - **Toast Visible (ms) & Gap After Toast (ms):** Fine-tune notification pacing (`5000ms + 1000ms` default).
+    - **Wait for Game Foreground:** Queue live injections triggered from Home Screen / WebApp until you return to the game (`sceSystemServiceGetAppFocusedAppStatus`).
+    - **Auto-Watch on Game Launch:** Enable/pause automatic injection on boot.
+    - **Stop Sequence on Plugin Error:** OFF = Smart Skip to next plugin; ON = stop remaining plugins immediately if one fails.
+    - **Payload Control (`Terminate Payload`):** Gracefully stop `chronicinjector.elf` directly from the UI.
+  - **`Logs` Tab:** Live color-coded `/data/sprx-inject/session.log` viewer with millisecond timestamps, toast delta audit (`[+XXXXms, waited=XXXXms]`), **Refresh**, **Clear**, and **Download**.
 
-It also keeps the plugin set on the console instead of inside a menu, so the same catalogue can be driven from a phone, a PC, or a script on the LAN.
+### 2. Standalone Injection Engine & Firmware 13.60+ Compatibility
+- **Native Game Detection (`sceKernelGetAppInfo`):** Works reliably on FW 13.60+ even when `KERN_PROC_PATHNAME` returns empty, with sandbox path fallback.
+- **Automatic Manual-Map Fallback:** Stages uploaded `.sprx` files cleanly into the target's sandbox (`0755`), elevates target credentials transiently during load, and automatically falls back to an in-memory PS5/PS4 FSELF/ELF manual mapper (`DT_RELA` + `DT_JMPREL` `R_X86_64_JMP_SLOT` + Sony `DT_SCE_*` tags + `module_start` / `DT_INIT_ARRAY`) whenever `sceKernelLoadStartModule` rejects custom FSELFs (`0x80020008` / `ENOEXEC`)—requiring **no OnionHEN and no `ps5debug-ng`**.
+- **Foreground-Aware Live Injection:** Queries `sceSystemServiceGetAppFocusedAppStatus` to distinguish whether the user is actively inside the game (inject immediately from phone/PC) or on the PS5 Home Screen / WebApp (queue cleanly and auto-inject 1s after returning to the game).
 
-## How it works
+### 3. Modular Per-Game Profiles (`/data/sprx-inject/profiles/<TITLE_ID>.ini`)
+```ini
+MASTER=1
+1|3|/data/sprx-inject/uploads/base_menu.sprx
+0|0|/mnt/usb0/mods/cheats.sprx
+```
+- **Line 1:** `MASTER=1` (enabled) or `MASTER=0` (disabled).
+- **Subsequent lines:** `<ENABLED_BIT>|<DELAY_SECONDS>|<FULL_SPRX_PATH>` in exact load order.
+- **Live & Boot Integrity Checks (`access(path, F_OK)`):** Missing files (e.g., an unplugged USB drive) are marked **`File not found`** and safely skipped without wiping them from `.ini`, automatically restoring when the drive returns.
 
-This is the `libhijacker` mechanism, without the HEN around it:
+### 4. Unified Game Discovery (`app.db` + Multi-Storage Fallback)
+- Reads a strict read-only SQLite3 snapshot of `/system_data/priv/mms/app.db` (`tbl_contentinfo`, zero ghost folders, covering internal SSD, M.2 NVMe `/mnt/ext1`, USB extended `/mnt/ext0`, PKG/fPKG, disc, PSN, and ShadowMountPlus titles) with automatic filesystem fallback across `/user/appmeta/`, `/mnt/ext1/`, and `/mnt/ext0/`.
+- Extracts human-readable `titleName` from PS5 `param.json` and PS4 binary `param.sfo`, and serves `icon0.png` / WebP / JPEG cover art with magic-byte `Content-Type` detection.
 
-1. Find the running game's process by title id.
-2. `ptrace`-attach to it and save the thread state.
-3. Resolve the game's own `sceKernelLoadStartModule` and `pthread_create` through the jailbreak's kernel read/write, by NID. Nothing is resolved against fixed per-firmware offsets.
-4. Map three pages in the game, stage the plugin path and a 59-byte loader stub in them, then call `pthread_create` on that stub. `module_start` runs on the new thread.
-5. Poll the game's module table until the plugin's basename shows up, which is the identity check. A non-negative return value from the loader is not treated as success on its own.
-6. Detach and leave the game as it was.
+### 5. Single-Port Multiplexing (`0.0.0.0:9189`), Process Naming & Paced PS5 Toasts
+- **Multiplexed Port `9189`:** Serves both HTTP (`GET`/`POST`/`HEAD`/`OPTIONS`) and 100% of ChronicInjector's original raw TCP protocol on port `9189` (plus loopback `127.0.0.1:9188` on PS5).
+- **Explicit PS5 Process Name (`chronicinjector.elf`):** Registered via `SYS_thr_set_name` so it displays cleanly in Payload Manager / Prospero Manager Active Processes.
+- **Paced PS5 Notifications** (native `sceKernelSendNotificationRequest` with `target_id = -1`, non-overlapping ~6s cadence):
+  1. **Boot:** `ChronicInjector WebUI\nWebUI Active • http://<PS5_IP>:9189`
+  2. **Background Queue:** `Queued • Return to Game\n<SPRX_FILENAME>`
+  3. **Auto-Watch Sequence:** `Injecting (1/3)\n<SPRX_FILENAME>` → `Injected Successfully (1/3)\n<SPRX_FILENAME>` (or `Injection Failed (1/3)\n<SPRX_FILENAME>`) → `SPRX Injection Done\n<GAME_TITLE_NAME>`
+  4. **Single Live Manual Inject:** `Injecting\n<SPRX_FILENAME>` → `Injected Successfully\n<SPRX_FILENAME>` (no sequence counter)
+- **Automatic PS5 Home Screen Shortcut (`ChronicInjector`, Title ID `CHRN00001`):** Installs/updates a native WebApp tile pointing to `http://127.0.0.1:9189/` via runtime-loaded `libSceIpmi` + `libSceAppInstUtil`. Replacing `assets/icon0.png` and rebuilding updates both the PS5 Home Screen tile and the Web UI logo automatically.
 
-No game code is patched. The only thing written into the game is memory the payload mapped itself.
+---
 
-The load runs as a transaction (`load_transaction.hpp`). If any step fails, the payload unwinds in reverse order and detaches. If a remote thread may already exist, the transaction is marked uncertain instead of retried, and the payload stays fail-closed until the game is restarted. That is deliberate: a duplicate load is worse than a refused one.
+## Project Layout
 
-`INJECT <title> dry` does everything up to the call and then backs out. Use it to check that a title can be hijacked on new hardware before you let it load anything.
+```text
+.
+├── Makefile                 # Builds dist/chronicInjector-webui.elf via ps5-payload-sdk
+├── build.py                 # Cross-platform build script (30 tests -> MSYS2/WSL/Linux SDK build)
+├── build.bat                # Windows one-click build wrapper
+├── assets/
+│   ├── param.json           # PS5 Home Screen WebApp shortcut metadata (CHRN00001 -> http://127.0.0.1:9189/)
+│   └── icon0.png            # 512x512 logo used for both the PS5 Home Screen tile and Web UI header/favicon
+├── media/
+│   └── screenshots/         # Web UI screenshots displayed in README.md
+├── injector/
+│   ├── main.cpp             # Startup naming, settings.ini, session.log, 9189 multiplexer, auto-watch, foreground queue, toasts, TCP protocol
+│   ├── app_installer.h / .c # Embedded icon0.png/param.json + PS5 Home Screen shortcut installer (libSceAppInstUtil)
+│   ├── appdb.h / .c         # Read-only SQLite3 snapshot reader for /system_data/priv/mms/app.db
+│   ├── profiles.h / .c      # Modular per-game .ini profile parser, atomic writer & integrity scanner
+│   ├── webui.h              # Embedded single-page HTML5/CSS3/Vanilla JS Web UI (Settings & Logs modal, breathing glow)
+│   ├── webui_server.h / .c  # Lightweight C HTTP server, app.db + multi-storage scanner, file browser & REST APIs
+│   ├── ps5_platform.h       # PS5 / host / MOCK_PS5 filesystem, socket & LAN IP abstraction
+│   ├── hijack.hpp / .cpp    # Libhijacker ptrace/NID loader, sceKernelGetAppInfo & FSELF manual-map fallback
+│   └── ...                  # protocol.hpp, load_transaction.hpp, ownership.hpp, plugin_file.hpp, remote_frame.hpp
+├── third_party/
+│   └── sqlite3.h / .c       # Official SQLite 3.46.1 amalgamation (Public Domain)
+└── tests/
+    ├── mock_ps5.h           # Mock PS5 syscalls, virtual FS remapping & foreground/runtime state
+    └── test_suite.py        # 30 end-to-end automated HTTP, TCP, app.db, Settings, foreground queue, security & stress tests
+```
 
-## Requirements
+---
 
-- A jailbroken console with elfldr listening on port 9021.
-- Kernel read/write available to payloads, which is what elfldr-based jailbreaks give you.
-- The payload runs as uid 0 with full capabilities. It sets this up itself on start and refuses to listen if that fails.
+## Building & Automated Tests
 
-**Use it on hardware you own.** A plugin is ordinary code that the game then runs with the game's privileges. The payload loads exactly what the catalogue names and never fetches anything from off the console.
+### One-Click Build (Windows / Linux)
+`build.bat` (Windows) and `python build.py` (Linux/macOS/Windows) automatically:
+1. Compile the real C/C++ server natively with `-DMOCK_PS5` and run all **30 end-to-end automated tests** in `tests/test_suite.py`.
+2. Cross-compile and link `dist/chronicInjector-webui.elf` using `ps5-payload-sdk` (auto-detecting MSYS2 `C:\msys64\opt\ps5-payload-sdk`, WSL, or native Linux `$PS5_PAYLOAD_SDK`).
 
-## Build
+```bat
+:: Windows (runs all 30 tests, then compiles dist/chronicInjector-webui.elf)
+build.bat --clean
+```
 
-You need the [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk).
+```sh
+# Linux / WSL
+export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
+python3 build.py --clean
+```
 
+Useful flags:
+- `build.bat --test-only` — run all 30 automated tests without building the ELF
+- `build.bat --skip-tests` — compile the ELF directly
+- `build.bat --sdk /path/to/ps5-payload-sdk` — specify a custom SDK path
+
+### Direct `make` (Linux / WSL / MSYS2)
 ```sh
 export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
 make
 ```
+Output: `dist/chronicInjector-webui.elf` (strict minimal `DT_NEEDED`: `libkernel_web.sprx`, `libSceLibcInternal.sprx`, `libSceNet.sprx`).
 
-Output is `build/chronicinjector.elf`. See [BUILD.md](BUILD.md) for the details and for deployment.
+---
 
-## Deploy
+## Deploying to PS5
 
-Send the ELF to elfldr:
+Send the payload via **Prospero Manager** (`http://<PS5_IP>:7070`), **PS5 Payload Manager**, or standard `elfldr` (port `9021`):
 
 ```sh
-nc -q0 192.168.1.100 9021 < build/chronicinjector.elf
+# Standard elfldr (port 9021):
+nc -q0 <PS5_IP> 9021 < dist/chronicInjector-webui.elf
 ```
 
-The payload starts, opens `127.0.0.1:9188`, and writes `/data/sprx-inject/sprxinj.log`. If a previous build still holds the port, the new one asks it to quit and takes over. If the old one refuses, the new one listens on the next free port instead of going dark.
-
-## Catalogue
-
-`/data/sprx-inject/catalog.ini`, same shape as HyperHEN's `sprx/catalog.ini`, so an existing one carries over:
-
-```ini
-[PPSA01234]
-plugin = overlay.sprx       ; a bare name resolves under /data/sprx-inject/plugins
-plugin = /data/mods/x.prx   ; an absolute path is used as given
-enabled = 1
+Once loaded, a PS5 notification toast displays the Web UI address:
+```text
+ChronicInjector WebUI
+WebUI Active • http://<PS5_IP>:9189
 ```
 
-Plugins load in the order listed. Unknown keys are kept when the file is rewritten, so hand edits are not lost.
+Open `http://<PS5_IP>:9189` (or `/web`) from any phone, PC, or PS5 browser—or tap the **ChronicInjector** tile directly on your PS5 Home Screen.
 
-## Control protocol
+---
 
-One text command per connection on `127.0.0.1:9188`. Replies are `ok`, `error <reason>`, or a block of lines.
+## HTTP REST API Reference (Port `9189`)
 
-```
+| Method & Route | Description |
+|---|---|
+| `GET /` (and `GET /web`) | Serves the embedded single-page Web UI (`200 OK`, `text/html`) |
+| `GET /web/logo.png` & `/favicon.ico` | Serves the embedded `assets/icon0.png` logo (`image/png`) |
+| `GET /web/api/status` | Live status snapshot (`version`, `build`, `fw`, `watching`, `game`, `game_pid`, `in_foreground`, `loaded_count`, `pending_count`, settings) |
+| `GET /web/api/settings` | Returns current persisted settings (`boot_delay_sec`, `min_boot_delay_sec`, `toasts_enabled`, `toast_visible_ms`, `toast_gap_ms`, `wait_for_foreground`, `stop_on_error`, `watching`) |
+| `POST /web/api/settings` | Updates and persists settings to `/data/sprx-inject/settings.ini` (enforces `boot_delay_sec >= 3`) |
+| `GET /POST /web/api/toast-config` | Reads or tunes notification pacing (`visible_ms`, `gap_ms`) |
+| `GET /web/api/games` | Reads `/system_data/priv/mms/app.db` read-only (with internal + NVMe `/mnt/ext1` + USB `/mnt/ext0` fallback), returning `PPSA*`/`CUSA*` metadata, profile states, LAN IP, watch/foreground state, and active running title |
+| `GET /web/api/icon?id=<TITLE_ID>` | Streams game cover art (`image/png`, `image/webp`, or `image/jpeg`) from `app.db` or storage metadata |
+| `GET /web/api/profile?id=<TITLE_ID>` | Loads profile with live `exists`, `injected`, `queued`, `handle`, and `in_foreground` states |
+| `POST /web/api/profile` | Saves full profile (`id`, `master`, `plugins`) or toggles `master` only |
+| `GET /web/api/browse?dir=<PATH>` | Lists subdirectories and `.sprx`/`.prx` files with dynamic `/data`, NVMe & USB shortcuts |
+| `POST /web/api/upload?id=<TITLE_ID>&filename=<NAME>` | Uploads `.sprx` (raw binary or `multipart/form-data`) to `/data/sprx-inject/uploads/` (`0755`) and appends to profile |
+| `POST /web/api/rename` | Renames physical `.sprx` on disk and updates `.ini` profiles (`409` if actively injected) |
+| `POST /web/api/delete` | Removes entry from `.ini` (`disk: false`) or permanently deletes from disk + `.ini` (`disk: true`; `409` if injected) |
+| `POST /web/api/inject` | Live-injects a single `.sprx` (or queues until foreground if game is in background & `wait_for_foreground` is enabled) |
+| `POST /web/api/inject-profile` | Runs a title's configured profile injection sequence (`dry: true` supported) |
+| `POST /web/api/eject` | Invokes `EJECT <TITLE_ID> <handle>` on the running game |
+| `POST /web/api/launch` | Launches an installed title cleanly via `sceSystemServiceLaunchApp` |
+| `POST /web/api/kill` | Terminates the currently running game (`sceSystemServiceKillApp` + fallback) |
+| `POST /web/api/restart` | Closes and relaunches a title with normal auto-injection |
+| `POST /web/api/safemode` | Arms volatile `skip_once_title`, closes & relaunches clean without modifying `.ini` |
+| `POST /web/api/watch` | Toggles Auto-Watch ON/OFF (`{"enabled": true/false}`) |
+| `GET /web/api/logs` | Serves `/data/sprx-inject/session.log` (`?download=1` triggers file download) |
+| `POST /web/api/logs/clear` | Clears `/data/sprx-inject/session.log` |
+| `POST /web/api/terminate` | Gracefully shuts down `chronicinjector.elf` on the PS5 |
+
+---
+
+## Raw TCP Control Protocol (Port `9189` & Loopback `9188`)
+
+One text command per TCP connection (100% compatible with original ChronicInjector):
+
+```text
 PING                          pong sprxinj <version> <build>
-STATUS                        key=value lines: watching, game, game_pid, catalogue size, loaded modules
-CATALOG                       one line per title: TITLEID \t a.sprx \t b.sprx ...
-PLUGINS                       files present in /data/sprx-inject/plugins, one per line
-ADD <TITLE> <file.sprx>       add a plugin to a title and save the catalogue
-REMOVE <TITLE> [<file>]       drop one plugin, or the whole title
-ENABLE <TITLE> on|off         turn a title's entries on or off without deleting them
-INJECT <TITLE>|now [dry]      load a title's plugins now ("now" means whatever game is running)
-LIST                          modules currently loaded in the running game: handle \t path
-WATCH on|off                  load a game's plugins automatically when it starts
-EJECT <TITLE> <handle>        stop and unload a plugin by handle
+STATUS                        key=value status block (watching, game, game_pid, counts, loaded modules)
+CATALOG                       configured titles and their plugin paths
+PLUGINS                       .sprx files in /data/sprx-inject/plugins and /data/sprx-inject/uploads
+ADD <TITLE> <path_or_file>    add plugin to <TITLE>.ini
+REMOVE <TITLE> [<file>]       remove one plugin or delete <TITLE>.ini
+ENABLE <TITLE> on|off         set MASTER=1 or MASTER=0 in <TITLE>.ini
+INJECT <TITLE>|now [dry]      inject enabled & existing plugins now ("dry" stages without executing)
+LIST                          currently loaded modules in the running game (handle\tpath)
+WATCH on|off                  toggle auto-injection on game boot
+EJECT <TITLE> <handle>        stop and unload module by handle
 KILLGAME                      terminate the running game process
-QUIT                          stop the payload
+PROCS / PROBE / GATE / WALK   firmware diagnostic helpers
+QUIT                          cleanly stop chronicinjector.elf
 ```
 
-`INJECT <title> dry` runs the whole transaction up to the remote call and then unwinds. Nothing is loaded. That is the check to run first on firmware you have not tried.
+---
 
-`KILLGAME` attaches to the running game and detaches with `SIGKILL`, which is how a tracer ends its tracee. It is there so a script can restart a title without a human at the pad; the console's own close-game path is still the right way when someone is using it.
+## Important Notes & Caveats
 
-Two diagnostic commands exist for bring-up on new firmware: `PROCS` dumps the kernel process table as `pid<TAB>comm<TAB>title<TAB>path`, which shows how the discovery rule sees a running game, and `GATE` reports the image range and version gate of the running title.
+- **Trusted LAN Only (No Authentication):** Port `9189` binds to `0.0.0.0` by default for immediate phone/PC/PS5 access on your local network. Do not expose port `9189` to the internet.
+- **Save Logs Before Restarting the Payload:** `/data/sprx-inject/session.log` is wiped (`"w"` mode) on every startup so each session stays clean. Download `session.log` from **Settings → Logs** before reloading the ELF if needed.
+- **Safe Minimum Boot Delay (`3s`):** Auto-injection waits for `game_loader_ready` plus at least `3` seconds (default `5s`, configurable in **Settings → General**) so plugins never race initial game startup.
+- **Active Injection Safety Locks & Error Handling:** Rename and permanent disk deletion are blocked (`HTTP 409`) while a plugin is loaded in memory. By default (`Stop Sequence on Plugin Error = OFF`), a clean per-plugin load failure shows `Injection Failed`, logs `[ERROR]`, and smart-skips to the next plugin; turning `Stop Sequence on Plugin Error = ON` halts remaining plugins immediately on failure.
+- **USB & Missing Files:** Unplugging a USB drive containing configured `.sprx` files never wipes your `.ini` profiles—missing plugins are skipped and marked `File not found` until reconnected.
+- **Best-Effort Ejection:** `EJECT` / `sceKernelStopUnloadModule` on PS5 hardware is currently a placeholder stub in `hijack.cpp`—use **Restart** or **Safe Mode** from the running game card to cleanly unload/reload plugins on console.
+- **Unloading / Updating Without Rebooting:** Use **Settings → Terminate Payload**, send `QUIT` to port `9189`, stop `chronicinjector.elf` in Payload Manager / Prospero Manager, or send a newer build (which automatically stops and replaces the previous instance).
 
-Try it from the console with `printf 'STATUS\n' | nc 127.0.0.1 9188`, or from your machine if the dev port is on.
+---
 
-Two details that matter:
+## Credits & License
 
-- `PING` still answers `pong sprxinj ...`. That string is the protocol identity, not the project name. It is kept so existing clients keep working.
-- If `/data/sprx-inject/dev-remote` exists, the payload also listens on the LAN on port 9189. That is a development switch. Anyone on the network can load plugins into your running game while it is present, so remove the file when you are done.
+**Special Thanks** to **StonedModder**, the original creator of **ChronicInjector** (`StonedModder/ChronicInjector`), for the foundation and inspiration that made building this Web UI possible — to **John Törnblom** (`ps5-payload-sdk`) and **itsPLK** (`ps5-payload-manager`) for the PS5 Home Screen WebApp shortcut installer pattern (`libSceAppInstUtil`) and `websrv` SystemService patterns — and to **drakmor** (`ShadowMountPlus`) for the read-only `app.db` (`tbl_contentinfo`) & multi-storage NVMe/USB game discovery approach. Includes the Public Domain **SQLite 3.46.1** amalgamation (`third_party/sqlite3.c`).
 
-## Status
+**ChronicInjector-WebUI** is derived from **ChronicInjector** (`StonedModder/ChronicInjector`) and **sprxinj** by **BlackBearReloaded**, which provide the core libhijacker/NID injection mechanism (`hijack.cpp`, `load_transaction.hpp`, `remote_frame.hpp`, `ownership.hpp`), itself crediting HYPERHEN / OnionHEN / LightningMods and John Törnblom's `ps5-payload-sdk`.
 
-The load path has been exercised on firmware 13.60. That is the only firmware it has run on. Other firmware is untested, not known broken; the mechanism avoids per-firmware offsets, but the process discovery and the module table walk have only been seen working on 13.60. If you try another version, run `INJECT <title> dry` first and check the log.
-
-Ejection is best effort. `sceKernelStopUnloadModule` on a plugin that spawned threads or holds resources may not return cleanly, and the payload will not retry a load after an uncertain result.
-
-## Credits and licence
-
-ChronicInjector is derived from **sprxinj** by **BlackBearReloaded**, which is the original work and the source of the load mechanism in `hijack.cpp`, `load_transaction.hpp` and `remote_frame.hpp`. The upstream copyright notice is kept in every file that carries it.
-
-Changes in this repository, relative to upstream sprxinj:
-
-
-- Added and reworked the catalogue handling: title validation, path escaping checks, ordered plugins, preservation of unknown keys on rewrite.
-- Added the control protocol surface described above, including `WATCH`, `EJECT` and `LIST`.
-- Bug fixes in the load transaction: explicit page ownership rollback, module-table identity check instead of trusting the loader return value, and a fail-closed state after an uncertain remote call.
-- Build changes: a plain `make` against the payload SDK, with the build id stamped in so a new payload can take over from an older one.
-
-Upstream itself credits the HYPERHEN / OnionHEN work; `load_transaction.hpp` notes it is derived from OnionHEN / LightningMods `ptrace_sprx_runtime.cpp`.
-
-This program is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License, version 3 or later**, as published by the Free Software Foundation. It is distributed in the hope that it will be useful, but **without any warranty**, without even the implied warranty of merchantability or fitness for a particular purpose. See [LICENSE](LICENSE) for the full text.
-
-Because this is a derivative of a GPL-3.0-or-later work, any distribution of this code or of a binary built from it must stay under GPL-3.0-or-later and must keep the upstream attribution. Do not relicense it.
+This project is licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)** without any warranty. See [LICENSE](LICENSE) for full terms. Any redistribution of the source or compiled ELF must remain under GPL-3.0-or-later and preserve upstream attribution.

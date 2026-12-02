@@ -64,16 +64,19 @@ bool kill_game(int pid, std::string *error = nullptr);
 
 // Target module-table query, matching HYPERHEN basename identity (not a path hash).
 std::uint32_t loaded_module_handle(int pid, const std::string &path);
+// Non-intrusive readiness probe: true once the target process has mapped its
+// libkernel module-loader exports (sceKernelLoadStartModule + pthread_create).
+bool game_loader_ready(int pid);
 // Refuse service takeover while an in-flight game call has unresolved ownership.
 bool injection_unresolved();
-
-// True on the console build (the injector can actually attach).
-bool injection_available();
 
 // Read-only diagnostic: every process the kernel scan sees, one per line as
 // "pid<TAB>comm<TAB>title<TAB>path". Used to discover what a running game
 // actually looks like on hardware before trusting the discovery rule.
 std::string process_table();
+
+// Read-only diagnostic: dump kinfo_proc flags + raw Ps5AppInfo bytes for pid.
+std::string probe_game_state(int pid);
 
 // Read-only diagnostic: single-step the running game's getpid wrapper and
 // report each instruction advance, so the syscall site can be located when the
